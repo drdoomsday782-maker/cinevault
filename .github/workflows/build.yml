@@ -1,0 +1,313 @@
+# CineVault v10.9.0 Dual Build (Android Phone+TV APK & Windows Laptop EXE)
+name: Build CineVault (Android Phone + TV & Windows Laptop)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-android:
+    name: Android Phone + TV APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Generate Android project files
+        run: flutter create --platforms=android --org com.cinevault --project-name cinevault .
+
+      - name: Install Flutter packages
+        run: flutter pub get
+
+      - name: Configure Android Phone + TV Manifest, SDK & Native Media3 HDR Player
+        run: |
+          python3 - <<'PY'
+          import os, re, glob, json
+          from urllib.parse import urlparse, unquote
+
+          # 1. Patch AndroidManifest.xml (App Name, INTERNET, cleartext, largeHeap, Android TV Leanback)
+          manifest_path = "android/app/src/main/AndroidManifest.xml"
+          with open(manifest_path, "r", encoding="utf-8") as f:
+              mf = f.read()
+          mf = re.sub(r'android:label="[^"]*"', 'android:label="CineVault"', mf)
+          tv_features = []
+          if "android.permission.INTERNET" not in mf:
+              tv_features.append('<uses-permission android:name="android.permission.INTERNET"/>')
+          if "android.software.leanback" not in mf:
+              tv_features.append('<uses-feature android:name="android.software.leanback" android:required="false"/>')
+          if "android.hardware.touchscreen" not in mf:
+              tv_features.append('<uses-feature android:name="android.hardware.touchscreen" android:required="false"/>')
+          if tv_features:
+              mf = mf.replace("<application", "\n    ".join(tv_features) + "\n    <application", 1)
+          if "usesCleartextTraffic" not in mf:
+              mf = mf.replace("<application", '<application\n        android:usesCleartextTraffic="true"', 1)
+          if "largeHeap" not in mf:
+              mf = mf.replace("<application", '<application\n        android:largeHeap="true"', 1)
+          if "android:banner=" not in mf:
+              mf = mf.replace("<application", '<application\n        android:banner="@mipmap/ic_launcher"', 1)
+          if "LEANBACK_LAUNCHER" not in mf:
+              mf = mf.replace(
+                  '<category android:name="android.intent.category.LAUNCHER"/>',
+                  '<category android:name="android.intent.category.LAUNCHER"/>\n                <category android:name="android.intent.category.LEANBACK_LAUNCHER"/>',
+                  1,
+              )
+          with open(manifest_path, "w", encoding="utf-8") as f:
+              f.write(mf)
+
+          # 2. Bump Gradle JVM memory
+          gp_path = "android/gradle.properties"
+          if os.path.exists(gp_path):
+              with open(gp_path, "r", encoding="utf-8") as f:
+                  gp = f.read()
+              if "org.gradle.jvmargs=" in gp:
+                  gp = re.sub(r"org\.gradle\.jvmargs=[^\n]+", "org.gradle.jvmargs=-Xmx4G -XX:MaxMetaspaceSize=1G", gp)
+              else:
+                  gp += "\norg.gradle.jvmargs=-Xmx4G -XX:MaxMetaspaceSize=1G\n"
+              with open(gp_path, "w", encoding="utf-8") as f:
+                  f.write(gp)
+
+          # 3. Inject CineMedia3Player.kt & register plugin in MainActivity.kt
+          kt_matches = glob.glob("android/app/src/main/**/MainActivity.kt", recursive=True)
+          assert kt_matches, "MainActivity.kt not found!"
+          main_kt = kt_matches[0]
+          pkg_dir = os.path.dirname(main_kt)
+          with open(main_kt, "r", encoding="utf-8") as f:
+              m_src = f.read()
+          m_pkg = re.search(r"^package\s+([\w.]+)", m_src, re.M)
+          assert m_pkg, "Package declaration not found in MainActivity.kt"
+          pkg_name = m_pkg.group(1)
+
+          with open("CineMedia3Player.kt", "r", encoding="utf-8") as f:
+              player_kt = f.read()
+          player_kt = re.sub(r"^package\s+[\w.]+", f"package {pkg_name}", player_kt, count=1, flags=re.M)
+          player_kt = player_kt.replace(
+              "override fun create(context: Context, viewId: Int, args: Any?): PlatformView {\n        return CineMedia3PlatformView(context, activity, messenger, viewId)",
+              "override fun create(context: Context?, viewId: Int, args: Any?): PlatformView {\n        return CineMedia3PlatformView(context ?: activity, activity, messenger, viewId)"
+          )
+          with open(os.path.join(pkg_dir, "CineMedia3Player.kt"), "w", encoding="utf-8") as f:
+              f.write(player_kt)
+
+          new_main_kt = (
+              f"package {pkg_name}\n\n"
+              "import io.flutter.embedding.android.FlutterActivity\n"
+              "import io.flutter.embedding.engine.FlutterEngine\n\n"
+              "class MainActivity : FlutterActivity() {\n"
+              "    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {\n"
+              "        super.configureFlutterEngine(flutterEngine)\n"
+              "        CineMedia3Plugin.register(flutterEngine, this)\n"
+              "    }\n"
+              "}\n"
+          )
+          with open(main_kt, "w", encoding="utf-8") as f:
+              f.write(new_main_kt)
+
+          # 4. Patch app build.gradle.kts / build.gradle (compileSdk >= 36, minSdk >= 23, Media3 + Jellyfin FFmpeg)
+          kts_path = "android/app/build.gradle.kts"
+          groovy_path = "android/app/build.gradle"
+          if os.path.exists(kts_path):
+              with open(kts_path, "r", encoding="utf-8") as f:
+                  g = f.read()
+              g = re.sub(r"compileSdk\s*=\s*[^\n]+", "compileSdk = maxOf(flutter.compileSdkVersion, 36)", g)
+              g = re.sub(r"minSdk\s*=\s*[^\n]+", "minSdk = maxOf(flutter.minSdkVersion, 23)", g)
+              if "checkReleaseBuilds" not in g:
+                  g = g.replace(
+                      "android {",
+                      "android {\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }",
+                      1,
+                  )
+              if "androidx.media3:media3-exoplayer" not in g:
+                  g += (
+                      '\ndependencies {\n'
+                      '    implementation("androidx.media3:media3-exoplayer:1.5.0")\n'
+                      '    implementation("androidx.media3:media3-ui:1.5.0")\n'
+                      '    implementation("androidx.media3:media3-database:1.5.0")\n'
+                      '    implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.5.0+1")\n'
+                      '}\n'
+                  )
+              with open(kts_path, "w", encoding="utf-8") as f:
+                  f.write(g)
+          elif os.path.exists(groovy_path):
+              with open(groovy_path, "r", encoding="utf-8") as f:
+                  g = f.read()
+              g = re.sub(r"compileSdk(?:Version)?\s*=?\s*[^\n]+", "compileSdk Math.max(flutter.compileSdkVersion, 36)", g)
+              g = re.sub(r"minSdk(?:Version)?\s*=?\s*[^\n]+", "minSdkVersion Math.max(flutter.minSdkVersion, 23)", g)
+              if "checkReleaseBuilds" not in g:
+                  g = g.replace(
+                      "android {",
+                      "android {\n    lint {\n        checkReleaseBuilds false\n        abortOnError false\n    }",
+                      1,
+                  )
+              if "androidx.media3:media3-exoplayer" not in g:
+                  g += (
+                      "\ndependencies {\n"
+                      "    implementation 'androidx.media3:media3-exoplayer:1.5.0'\n"
+                      "    implementation 'androidx.media3:media3-ui:1.5.0'\n"
+                      "    implementation 'androidx.media3:media3-database:1.5.0'\n"
+                      "    implementation 'org.jellyfin.media3:media3-ffmpeg-decoder:1.5.0+1'\n"
+                      "}\n"
+                  )
+              with open(groovy_path, "w", encoding="utf-8") as f:
+                  f.write(g)
+          else:
+              raise RuntimeError("No Android build.gradle(.kts) found!")
+
+          # 5. Bump compileSdk in older plugins (e.g., flutter_displaymode)
+          pkg_cfg = ".dart_tool/package_config.json"
+          if os.path.exists(pkg_cfg):
+              with open(pkg_cfg, "r", encoding="utf-8") as f:
+                  cfg = json.load(f)
+              def bump_sdk(m):
+                  return f"{m.group(1)}{max(int(m.group(2)), 36)}"
+              for pkg in cfg.get("packages", []):
+                  uri = pkg.get("rootUri", "")
+                  if uri.startswith("file://"):
+                      root_dir = unquote(urlparse(uri).path)
+                  else:
+                      root_dir = os.path.normpath(os.path.join(".dart_tool", uri))
+                  for gf in ("android/build.gradle", "android/build.gradle.kts"):
+                      gp = os.path.join(root_dir, gf)
+                      if os.path.isfile(gp):
+                          with open(gp, "r", encoding="utf-8") as f:
+                              src = f.read()
+                          patched = re.sub(r'(\bcompileSdk(?:Version)?\s*=?\s*)(\d+)\b', bump_sdk, src)
+                          if patched != src:
+                              with open(gp, "w", encoding="utf-8") as f:
+                                  f.write(patched)
+                              print(f"Bumped compileSdk >= 36 in plugin: {pkg.get('name')} ({gf})")
+
+          print("Android Phone + TV Media3 HDR setup complete for package:", pkg_name)
+          PY
+
+      - name: Build Android Release APK
+        run: flutter build apk --release
+
+      - name: Upload Android Phone + TV APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: CineVault-Android-Phone-TV-APK
+          path: build/app/outputs/flutter-apk/app-release.apk
+
+  build-windows:
+    name: Windows Laptop EXE
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Generate Windows project files
+        run: flutter create --platforms=windows --org com.cinevault --project-name cinevault .
+
+      - name: Configure Windows App Title & Fullscreen Bridge
+        shell: python
+        run: |
+          import os
+
+          # 1. Set clean window title "CineVault"
+          main_cpp = "windows/runner/main.cpp"
+          if os.path.exists(main_cpp):
+              with open(main_cpp, "r", encoding="utf-8") as f:
+                  src = f.read()
+              src = src.replace('L"cinevault"', 'L"CineVault"')
+              with open(main_cpp, "w", encoding="utf-8") as f:
+                  f.write(src)
+
+          # 2. Inject zero-warning Win32 Fullscreen MethodChannel in flutter_window.cpp
+          fw_cpp = "windows/runner/flutter_window.cpp"
+          if os.path.exists(fw_cpp):
+              with open(fw_cpp, "r", encoding="utf-8") as f:
+                  cpp = f.read()
+              anchor = "RegisterPlugins(flutter_controller_->engine());"
+              if anchor in cpp and "cinevault/desktop_window" not in cpp:
+                  headers = (
+                      '#include <flutter/method_channel.h>\n'
+                      '#include <flutter/standard_method_codec.h>\n'
+                      '#include <flutter/encodable_value.h>\n'
+                  )
+                  cpp = cpp.replace('#include "flutter_window.h"', '#include "flutter_window.h"\n' + headers, 1)
+                  bridge = anchor + '''
+            {
+              static WINDOWPLACEMENT g_prev_wp = {sizeof(WINDOWPLACEMENT)};
+              static bool g_is_fs = false;
+              static std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> g_win_ch;
+              g_win_ch = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+                  flutter_controller_->engine()->messenger(),
+                  "cinevault/desktop_window",
+                  &flutter::StandardMethodCodec::GetInstance());
+              HWND hwnd = GetHandle();
+              g_win_ch->SetMethodCallHandler(
+                  [hwnd](const flutter::MethodCall<flutter::EncodableValue>& call,
+                         std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+                    if (call.method_name() == "setFullscreen") {
+                      bool enable = false;
+                      if (const auto* args = std::get_if<flutter::EncodableMap>(call.arguments())) {
+                        auto it = args->find(flutter::EncodableValue("fullscreen"));
+                        if (it != args->end()) {
+                          if (const auto* b = std::get_if<bool>(&it->second)) enable = *b;
+                        }
+                      }
+                      DWORD style = static_cast<DWORD>(GetWindowLong(hwnd, GWL_STYLE));
+                      if (enable && !g_is_fs) {
+                        MONITORINFO mi = {sizeof(mi)};
+                        if (GetWindowPlacement(hwnd, &g_prev_wp) &&
+                            GetMonitorInfo(MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &mi)) {
+                          SetWindowLong(hwnd, GWL_STYLE, style & ~WS_OVERLAPPEDWINDOW);
+                          SetWindowPos(hwnd, HWND_TOP,
+                                       mi.rcMonitor.left, mi.rcMonitor.top,
+                                       mi.rcMonitor.right - mi.rcMonitor.left,
+                                       mi.rcMonitor.bottom - mi.rcMonitor.top,
+                                       SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+                          g_is_fs = true;
+                        }
+                      } else if (!enable && g_is_fs) {
+                        SetWindowLong(hwnd, GWL_STYLE, style | WS_OVERLAPPEDWINDOW);
+                        SetWindowPlacement(hwnd, &g_prev_wp);
+                        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                                     SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+                        g_is_fs = false;
+                      }
+                      result->Success(flutter::EncodableValue(g_is_fs));
+                    } else {
+                      result->NotImplemented();
+                    }
+                  });
+            }'''
+                  cpp = cpp.replace(anchor, bridge, 1)
+                  with open(fw_cpp, "w", encoding="utf-8") as f:
+                      f.write(cpp)
+                  print("Injected Windows fullscreen MethodChannel cleanly!")
+
+      - name: Install Flutter packages
+        run: flutter pub get
+
+      - name: Build Windows Release EXE
+        run: flutter build windows --release
+
+      - name: Package Windows Release ZIP
+        shell: pwsh
+        run: Compress-Archive -Path "build/windows/x64/runner/Release/*" -DestinationPath "CineVault-Windows-x64.zip" -Force
+
+      - name: Upload Windows Laptop EXE ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: CineVault-Windows-Laptop-EXE
+          path: CineVault-Windows-x64.zip

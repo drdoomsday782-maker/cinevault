@@ -265,7 +265,7 @@ private class SniFragmentingSocket : Socket() {
                 val lp = localPeer
                 val up = upstream
 
-                val downTask = CineSniPool.executor.submit {
+                val downTask = CineSniPool.executor.submit(Runnable {
                     try {
                         val buf = ByteArray(65536)
                         val upIn = up.getInputStream()
@@ -280,7 +280,7 @@ private class SniFragmentingSocket : Socket() {
                     } finally {
                         try { lp.shutdownOutput() } catch (_: Throwable) {}
                     }
-                }
+                })
 
                 try {
                     val buf = ByteArray(32768)

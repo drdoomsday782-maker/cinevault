@@ -1,5 +1,4 @@
-// CineVault v10.9.0 — Android Phone + TV Native Media3 HDR/DV + 350MB Preload + 144Hz
-// CineVault Native Android Media3 HDR/DV SurfaceView Player (Instant Preload + Deep Lookahead + 144Hz Smooth)
+// CineVault v11.0.0 — Android Phone + TV Native Media3 HDR/DV + Built-in OkHttp Multi-DoH + TLS SNI-Split + 350MB Preload + 144Hz
 package com.example.cinevault
 
 import android.app.Activity
@@ -32,11 +31,12 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.CacheWriter
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -54,10 +54,544 @@ import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.StandardMessageCodec
 import io.flutter.plugin.platform.PlatformView
 import io.flutter.plugin.platform.PlatformViewFactory
+import okhttp3.Dns
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
 import java.io.File
+import java.io.IOException
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketAddress
+import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import javax.net.SocketFactory
+
+// ================= BUILT-IN MULTI-DoH DNS RESOLVER (1.1.1.1 / 8.8.8.8 / Worker /doh) =================
+// Runs natively inside Android Media3 OkHttp -> bypasses Jio/Airtel System DNS blocks with ZERO OS DNS changes!
+
+private object CineDohDns : Dns {
+    private const val WORKER_DOH_URL = "https://cinevault-v10.bentenallseries.workers.dev/doh"
+    private const val TTL_MS = 15L * 60L * 1000L
+
+    private data class CacheEntry(val addrs: List<InetAddress>, val savedMs: Long)
+
+    private val cache = ConcurrentHashMap<String, CacheEntry>()
+    private val ipv4Regex = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
+
+    private val bootstrapHosts = setOf(
+        "1.1.1.1",
+        "1.0.0.1",
+        "8.8.8.8",
+        "8.8.4.4",
+        "cloudflare-dns.com",
+        "dns.google",
+        "cinevault-v10.bentenallseries.workers.dev"
+    )
+
+    private val bootstrapClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+
+    private fun isIpLiteral(host: String): Boolean {
+        return ipv4Regex.matches(host) || host.contains(":")
+    }
+
+    private fun isBogusSinkholeIp(ip: String): Boolean {
+        val s = ip.trim()
+        return s.isEmpty() ||
+            s == "0.0.0.0" ||
+            s == "::" ||
+            s == "::1" ||
+            s.startsWith("127.") ||
+            s == "49.44.79.236" ||
+            s.startsWith("49.44.147.")
+    }
+
+    private fun querySingleDoh(url: String, wantType: Int): List<InetAddress> {
+        val out = ArrayList<InetAddress>()
+        try {
+            val req = Request.Builder()
+                .url(url)
+                .header("Accept", "application/dns-json")
+                .build()
+            bootstrapClient.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) return out
+                val body = res.body?.string() ?: return out
+                val json = JSONObject(body)
+                val answers = json.optJSONArray("Answer") ?: return out
+                for (i in 0 until answers.length()) {
+                    val obj = answers.optJSONObject(i) ?: continue
+                    if (obj.optInt("type", 0) == wantType) {
+                        val ip = obj.optString("data", "").trim()
+                        if (ip.isNotEmpty() && !isBogusSinkholeIp(ip)) {
+                            try {
+                                out.add(InetAddress.getByName(ip))
+                            } catch (_: Throwable) {}
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+        return out
+    }
+
+    private fun resolveViaDoh(host: String): List<InetAddress> {
+        val enc = try {
+            URLEncoder.encode(host, "UTF-8")
+        } catch (_: Throwable) {
+            host
+        }
+
+        // 1. IPv4 (A) via IP literals (1.1.1.1 / 8.8.8.8 / 1.0.0.1) + DoH domains + Unblockable Worker /doh
+        val v4Endpoints = listOf(
+            "https://1.1.1.1/dns-query?name=$enc&type=A",
+            "https://8.8.8.8/resolve?name=$enc&type=A",
+            "https://1.0.0.1/dns-query?name=$enc&type=A",
+            "https://cloudflare-dns.com/dns-query?name=$enc&type=A",
+            "https://dns.google/resolve?name=$enc&type=A",
+            "$WORKER_DOH_URL?name=$enc&type=A"
+        )
+        for (ep in v4Endpoints) {
+            val found = querySingleDoh(ep, 1)
+            if (found.isNotEmpty()) return found
+        }
+
+        // 2. IPv6 (AAAA) fallback for IPv6-only mobile towers
+        val v6Endpoints = listOf(
+            "https://cloudflare-dns.com/dns-query?name=$enc&type=AAAA",
+            "https://dns.google/resolve?name=$enc&type=AAAA",
+            "$WORKER_DOH_URL?name=$enc&type=AAAA"
+        )
+        for (ep in v6Endpoints) {
+            val found = querySingleDoh(ep, 28)
+            if (found.isNotEmpty()) return found
+        }
+
+        return emptyList()
+    }
+
+    override fun lookup(hostname: String): List<InetAddress> {
+        val clean = hostname.trim().lowercase(Locale.US)
+        if (clean.isEmpty()) throw UnknownHostException("Empty host")
+        if (clean == "localhost" || clean == "127.0.0.1" || isIpLiteral(clean)) {
+            return listOf(InetAddress.getByName(clean))
+        }
+        if (bootstrapHosts.contains(clean)) {
+            return Dns.SYSTEM.lookup(hostname)
+        }
+
+        val now = System.currentTimeMillis()
+        val cached = cache[clean]
+        if (cached != null && (now - cached.savedMs) < TTL_MS && cached.addrs.isNotEmpty()) {
+            return cached.addrs
+        }
+
+        val dohAddrs = resolveViaDoh(clean)
+        if (dohAddrs.isNotEmpty()) {
+            cache[clean] = CacheEntry(dohAddrs, now)
+            if (cache.size > 500) cache.clear()
+            return dohAddrs
+        }
+
+        // Fallback to Android System DNS only if all DoH endpoints are unreachable
+        val sysAddrs = Dns.SYSTEM.lookup(hostname).filter { !isBogusSinkholeIp(it.hostAddress ?: "") }
+        if (sysAddrs.isNotEmpty()) return sysAddrs
+        throw UnknownHostException("Unable to resolve $hostname")
+    }
+}
+
+// ================= NATIVE TLS ClientHello SNI-SPLITTER (GoodbyeDPI Technique) =================
+// Uses a real OS loopback Socket (100% Conscrypt/BoringSSL safe!) to split ONLY the first TLS ClientHello
+// packet into 3 TCP segments -> bypasses Jio/Airtel SNI/DPI blocks directly from user's own IP!
+
+private object CineSniPool {
+    val executor = Executors.newCachedThreadPool { r ->
+        Thread(r, "cv-sni").apply { isDaemon = true }
+    }
+}
+
+private class SniFragmentingSocket : Socket() {
+    @Volatile
+    private var remoteSock: Socket? = null
+    @Volatile
+    private var localAcceptSock: Socket? = null
+    @Volatile
+    private var tunnelSrv: ServerSocket? = null
+
+    override fun connect(endpoint: SocketAddress?) {
+        connect(endpoint, 0)
+    }
+
+    override fun connect(endpoint: SocketAddress?, timeout: Int) {
+        val isa = endpoint as? InetSocketAddress
+        val targetAddr = isa?.address
+        val targetPort = isa?.port ?: 0
+        if (targetAddr == null || targetAddr.isLoopbackAddress || targetPort != 443) {
+            super.connect(endpoint, timeout)
+            return
+        }
+
+        val connTimeout = if (timeout > 0) timeout else 12_000
+        val loopback = InetAddress.getByName("127.0.0.1")
+        val srv = ServerSocket(0, 1, loopback)
+        srv.soTimeout = connTimeout
+        tunnelSrv = srv
+        val localPort = srv.localPort
+
+        CineSniPool.executor.execute {
+            var localPeer: Socket? = null
+            var upstream: Socket? = null
+            try {
+                localPeer = srv.accept()
+                localAcceptSock = localPeer
+                try { srv.close() } catch (_: Throwable) {}
+                localPeer.tcpNoDelay = true
+
+                upstream = Socket()
+                upstream.tcpNoDelay = true
+                upstream.connect(InetSocketAddress(targetAddr, targetPort), connTimeout)
+                remoteSock = upstream
+
+                val lp = localPeer
+                val up = upstream
+
+                val downTask = CineSniPool.executor.submit {
+                    try {
+                        val buf = ByteArray(65536)
+                        val upIn = up.getInputStream()
+                        val lpOut = lp.getOutputStream()
+                        while (true) {
+                            val n = upIn.read(buf)
+                            if (n <= 0) break
+                            lpOut.write(buf, 0, n)
+                            lpOut.flush()
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        try { lp.shutdownOutput() } catch (_: Throwable) {}
+                    }
+                }
+
+                try {
+                    val buf = ByteArray(32768)
+                    val lpIn = lp.getInputStream()
+                    val upOut = up.getOutputStream()
+                    var firstPacket = true
+                    while (true) {
+                        val n = lpIn.read(buf)
+                        if (n <= 0) break
+                        if (firstPacket && n > 20 && buf[0] == 0x16.toByte()) {
+                            firstPacket = false
+                            // Fragment ClientHello into 3 TCP segments so stateless ISP DPI cannot read SNI
+                            upOut.write(buf, 0, 2)
+                            upOut.flush()
+                            try { Thread.sleep(3) } catch (_: Throwable) {}
+                            val mid = minOf(18, n - 2)
+                            if (mid > 0) {
+                                upOut.write(buf, 2, mid)
+                                upOut.flush()
+                                try { Thread.sleep(3) } catch (_: Throwable) {}
+                            }
+                            val rem = n - (2 + mid)
+                            if (rem > 0) {
+                                upOut.write(buf, 2 + mid, rem)
+                                upOut.flush()
+                            }
+                        } else {
+                            firstPacket = false
+                            upOut.write(buf, 0, n)
+                            upOut.flush()
+                        }
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    try { up.shutdownOutput() } catch (_: Throwable) {}
+                }
+
+                try { downTask.get(5, TimeUnit.SECONDS) } catch (_: Throwable) {}
+            } catch (_: Throwable) {
+            } finally {
+                try { srv.close() } catch (_: Throwable) {}
+                try { localPeer?.close() } catch (_: Throwable) {}
+                try { upstream?.close() } catch (_: Throwable) {}
+            }
+        }
+
+        try {
+            super.connect(InetSocketAddress(loopback, localPort), connTimeout)
+        } catch (e: IOException) {
+            try { srv.close() } catch (_: Throwable) {}
+            throw e
+        }
+    }
+
+    override fun close() {
+        try { tunnelSrv?.close() } catch (_: Throwable) {}
+        try { localAcceptSock?.close() } catch (_: Throwable) {}
+        try { remoteSock?.close() } catch (_: Throwable) {}
+        super.close()
+    }
+}
+
+private class SniSplitSocketFactory : SocketFactory() {
+    override fun createSocket(): Socket = SniFragmentingSocket()
+
+    override fun createSocket(host: String, port: Int): Socket {
+        return SniFragmentingSocket().apply {
+            connect(InetSocketAddress(host, port), 12_000)
+        }
+    }
+
+    override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket {
+        return SniFragmentingSocket().apply {
+            bind(InetSocketAddress(localHost, localPort))
+            connect(InetSocketAddress(host, port), 12_000)
+        }
+    }
+
+    override fun createSocket(host: InetAddress, port: Int): Socket {
+        return SniFragmentingSocket().apply {
+            connect(InetSocketAddress(host, port), 12_000)
+        }
+    }
+
+    override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket {
+        return SniFragmentingSocket().apply {
+            bind(InetSocketAddress(localAddress, localPort))
+            connect(InetSocketAddress(address, port), 12_000)
+        }
+    }
+}
+
+// ================= SHARED OKHTTP CLIENTS + NATIVE BUZZHEAVIER DIRECT RESOLVER =================
+
+private object CineHttpEngine {
+    val dohClient: OkHttpClient = OkHttpClient.Builder()
+        .dns(CineDohDns)
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .retryOnConnectionFailure(true)
+        .build()
+
+    val sniSplitClient: OkHttpClient = OkHttpClient.Builder()
+        .dns(CineDohDns)
+        .socketFactory(SniSplitSocketFactory())
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .retryOnConnectionFailure(true)
+        .build()
+
+    private val buzzMirrors = listOf("bzzhr.co", "buzzheavier.com", "fuckingfast.net")
+    private val hxGetRegex = Regex("""hx-get=["']([^"']*download[^"']*)["']""", RegexOption.IGNORE_CASE)
+    private val hrefRegex = Regex("""href=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+
+    private fun isInvalidRedirect(url: String, bzId: String): Boolean {
+        val u = url.trim()
+        if (u.isEmpty() || (!u.startsWith("http://") && !u.startsWith("https://"))) return true
+        val parsed = try { Uri.parse(u) } catch (_: Throwable) { return true }
+        val host = (parsed.host ?: "").lowercase(Locale.US)
+        val path = (parsed.path ?: "").trimEnd('/').lowercase(Locale.US)
+        if (host == "buzzheavier.com" || host == "www.buzzheavier.com" || host == "bzzhr.co" || host == "bzzhr.to" || host == "fuckingfast.net") {
+            val idLow = bzId.lowercase(Locale.US)
+            if (path.isEmpty() || path == "/$idLow" || path == "/f/$idLow" ||
+                path == "/login" || path == "/register" || path == "/terms" ||
+                path == "/privacy" || path == "/dmca" || path == "/faq") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun normalizeRedirect(raw: String?, baseHost: String, bzId: String): String? {
+        if (raw.isNullOrBlank()) return null
+        var r = raw.trim()
+        if (r.startsWith("//")) r = "https:$r"
+        else if (r.startsWith("/")) r = "https://$baseHost$r"
+        return if (isInvalidRedirect(r, bzId)) null else r
+    }
+
+    private fun tryResolveWithClient(
+        baseClient: OkHttpClient,
+        bzId: String,
+        ua: String,
+        isSniSplit: Boolean
+    ): Map<String, Any>? {
+        val noRedirClient = baseClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .connectTimeout(7, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .build()
+
+        val probeClient = baseClient.newBuilder()
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .connectTimeout(7, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .build()
+
+        for (host in buzzMirrors) {
+            val pageUrl = "https://$host/$bzId"
+            val directDlUrl = "$pageUrl/download"
+            var resolvedLoc: String? = null
+            var cookieStr = ""
+
+            // Shot A: Direct HTMX /download call
+            try {
+                val reqA = Request.Builder()
+                    .url(directDlUrl)
+                    .header("User-Agent", ua)
+                    .header("Accept", "*/*")
+                    .header("Referer", pageUrl)
+                    .header("HX-Request", "true")
+                    .header("HX-Current-URL", pageUrl)
+                    .build()
+                noRedirClient.newCall(reqA).execute().use { res ->
+                    val setCookies = res.headers("Set-Cookie")
+                    if (setCookies.isNotEmpty()) {
+                        cookieStr = setCookies.map { it.substringBefore(";").trim() }.filter { it.isNotEmpty() }.joinToString("; ")
+                    }
+                    var redir = res.header("hx-redirect")
+                        ?: res.header("HX-Redirect")
+                        ?: res.header("hx-location")
+                        ?: res.header("Location")
+                        ?: res.header("location")
+                    if (redir.isNullOrBlank() && res.code in 200..299) {
+                        val b = res.body?.string() ?: ""
+                        redir = hrefRegex.find(b)?.groupValues?.getOrNull(1)
+                    }
+                    resolvedLoc = normalizeRedirect(redir, host, bzId)
+                }
+            } catch (_: Throwable) {}
+
+            // Shot B: Load page HTML, grab cookies + exact hx-get path, then call /download
+            if (resolvedLoc == null) {
+                try {
+                    val reqPage = Request.Builder()
+                        .url(pageUrl)
+                        .header("User-Agent", ua)
+                        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                        .header("Accept-Language", "en-US,en;q=0.9")
+                        .build()
+                    var dlUrl: String? = null
+                    noRedirClient.newCall(reqPage).execute().use { res ->
+                        if (res.code == 200) {
+                            val setCookies = res.headers("Set-Cookie")
+                            if (setCookies.isNotEmpty()) {
+                                cookieStr = setCookies.map { it.substringBefore(";").trim() }.filter { it.isNotEmpty() }.joinToString("; ")
+                            }
+                            val html = res.body?.string() ?: ""
+                            val low = html.lowercase(Locale.US)
+                            if (!low.contains("just a moment") && !low.contains("cf-challenge") && !low.contains("cf-turnstile")) {
+                                val hx = hxGetRegex.find(html)?.groupValues?.getOrNull(1)?.trim()
+                                dlUrl = when {
+                                    hx.isNullOrEmpty() -> directDlUrl
+                                    hx.startsWith("//") -> "https:$hx"
+                                    hx.startsWith("/") -> "https://$host$hx"
+                                    else -> hx
+                                }
+                            }
+                        }
+                    }
+
+                    if (!dlUrl.isNullOrEmpty()) {
+                        val reqDlB = Request.Builder()
+                            .url(dlUrl!!)
+                            .header("User-Agent", ua)
+                            .header("Referer", pageUrl)
+                            .header("HX-Request", "true")
+                            .header("HX-Current-URL", pageUrl)
+                            .header("X-Requested-With", "XMLHttpRequest")
+                        if (cookieStr.isNotEmpty()) reqDlB.header("Cookie", cookieStr)
+                        noRedirClient.newCall(reqDlB.build()).execute().use { res ->
+                            var redir = res.header("hx-redirect")
+                                ?: res.header("HX-Redirect")
+                                ?: res.header("hx-location")
+                                ?: res.header("Location")
+                                ?: res.header("location")
+                            if (redir.isNullOrBlank() && res.code in 200..299) {
+                                val b = res.body?.string() ?: ""
+                                redir = hrefRegex.find(b)?.groupValues?.getOrNull(1)
+                            }
+                            resolvedLoc = normalizeRedirect(redir, host, bzId)
+                        }
+                    }
+                } catch (_: Throwable) {}
+            }
+
+            if (resolvedLoc != null) {
+                // Verify final CDN stream & follow any 302 redirects to final node!
+                val candidateUrl = resolvedLoc!!
+                val probeClients = if (isSniSplit) {
+                    listOf(Pair(probeClient, true))
+                } else {
+                    listOf(
+                        Pair(probeClient, false),
+                        Pair(
+                            sniSplitClient.newBuilder()
+                                .connectTimeout(7, TimeUnit.SECONDS)
+                                .readTimeout(8, TimeUnit.SECONDS)
+                                .build(),
+                            true
+                        )
+                    )
+                }
+
+                for ((pClient, usedSni) in probeClients) {
+                    try {
+                        val pReqB = Request.Builder()
+                            .url(candidateUrl)
+                            .header("User-Agent", ua)
+                            .header("Referer", pageUrl)
+                            .header("Range", "bytes=0-1023")
+                            .header("Accept-Encoding", "identity")
+                        if (cookieStr.isNotEmpty()) pReqB.header("Cookie", cookieStr)
+                        pClient.newCall(pReqB.build()).execute().use { pRes ->
+                            if (pRes.code == 200 || pRes.code == 206 || pRes.code == 416) {
+                                val finalUrl = pRes.request.url.toString()
+                                return mapOf(
+                                    "ok" to true,
+                                    "url" to finalUrl,
+                                    "referer" to pageUrl,
+                                    "cookie" to cookieStr,
+                                    "ua" to ua,
+                                    "sniSplit" to usedSni
+                                )
+                            }
+                        }
+                    } catch (_: Throwable) {}
+                }
+            }
+        }
+        return null
+    }
+
+    fun resolveBuzzDirect(bzId: String, ua: String): Map<String, Any> {
+        val cleanId = bzId.trim()
+        if (cleanId.isEmpty()) return mapOf("ok" to false)
+        // Wave 1: Pure Native OkHttp + Multi-DoH (zero loopback overhead!)
+        val direct = tryResolveWithClient(dohClient, cleanId, ua, false)
+        if (direct != null) return direct
+        // Wave 2: Native OkHttp + Multi-DoH + TLS ClientHello SNI-Splitter (bypasses strict Jio/Airtel SNI/DPI!)
+        val split = tryResolveWithClient(sniSplitClient, cleanId, ua, true)
+        if (split != null) return split
+        return mapOf("ok" to false)
+    }
+}
 
 @OptIn(UnstableApi::class)
 private object CineMedia3Cache {
@@ -87,11 +621,9 @@ private object CineMedia3Cache {
         }
     }
 
-    fun buildHttpFactory(headers: Map<String, String>): DefaultHttpDataSource.Factory {
-        val httpFactory = DefaultHttpDataSource.Factory()
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(12_000)
-            .setReadTimeoutMs(20_000)
+    fun buildHttpFactory(headers: Map<String, String>, sniSplit: Boolean = false): HttpDataSource.Factory {
+        val client = if (sniSplit) CineHttpEngine.sniSplitClient else CineHttpEngine.dohClient
+        val httpFactory = OkHttpDataSource.Factory(client)
         val extraHeaders = HashMap<String, String>()
         var ua: String? = null
         for ((k, v) in headers) {
@@ -112,7 +644,7 @@ private object CineMedia3Cache {
 
     fun buildCacheDataSourceFactory(
         context: Context,
-        httpFactory: DefaultHttpDataSource.Factory
+        httpFactory: HttpDataSource.Factory
     ): CacheDataSource.Factory? {
         val cache = getCache(context) ?: return null
         return CacheDataSource.Factory()
@@ -135,7 +667,8 @@ private object CineMedia3Cache {
         headers: Map<String, String>,
         cacheKey: String,
         headBytes: Long,
-        fileSize: Long
+        fileSize: Long,
+        sniSplit: Boolean = false
     ) {
         if (url.isEmpty() || url.startsWith("/") || url.startsWith("file://")) return
         val key = if (cacheKey.isNotEmpty()) cacheKey else url
@@ -150,7 +683,7 @@ private object CineMedia3Cache {
         preloadExecutor.execute {
             if (myGen != preloadGen.get()) return@execute
             try {
-                val httpFactory = buildHttpFactory(headers)
+                val httpFactory = buildHttpFactory(headers, sniSplit)
                 val cacheFactory = buildCacheDataSourceFactory(appCtx, httpFactory) ?: return@execute
                 val uri = Uri.parse(url)
 
@@ -209,6 +742,8 @@ private object CineMedia3Cache {
 }
 
 object CineMedia3Plugin {
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     fun register(flutterEngine: FlutterEngine, activity: Activity) {
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         MethodChannel(messenger, "cinevault/media3_probe").setMethodCallHandler { call, result ->
@@ -220,6 +755,21 @@ object CineMedia3Plugin {
                     val hasLeanback = activity.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
                     result.success(isTvMode || hasLeanback)
                 }
+                "resolveBuzzDirect" -> {
+                    val bzId = call.argument<String>("bzId") ?: ""
+                    val ua = call.argument<String>("userAgent")
+                        ?: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                    CineSniPool.executor.execute {
+                        val resp = try {
+                            CineHttpEngine.resolveBuzzDirect(bzId, ua)
+                        } catch (_: Throwable) {
+                            mapOf("ok" to false)
+                        }
+                        mainHandler.post {
+                            try { result.success(resp) } catch (_: Throwable) {}
+                        }
+                    }
+                }
                 "preload" -> {
                     val url = call.argument<String>("url") ?: ""
                     val cacheKey = call.argument<String>("cacheKey") ?: url
@@ -230,7 +780,8 @@ object CineMedia3Plugin {
                     }
                     val headBytes = (call.argument<Number>("headBytes")?.toLong() ?: (6L * 1024L * 1024L))
                     val fileSize = (call.argument<Number>("fileSize")?.toLong() ?: 0L)
-                    CineMedia3Cache.preload(activity, url, headers, cacheKey, headBytes, fileSize)
+                    val sniSplit = call.argument<Boolean>("sniSplit") ?: false
+                    CineMedia3Cache.preload(activity, url, headers, cacheKey, headBytes, fileSize, sniSplit)
                     result.success(true)
                 }
                 "cancelPreload" -> {
@@ -290,6 +841,18 @@ private class CineMedia3PlatformView(
     private var disposed: Boolean = false
     private var previousColorMode: Int = ActivityInfo.COLOR_MODE_DEFAULT
 
+    // Active stream context so Media3 can silently self-retry with SNI-Split if ISP drops TLS!
+    private var activeUrl: String = ""
+    private var activeCacheKey: String = ""
+    private var activeHeaders: Map<String, String> = emptyMap()
+    private var activeStartMs: Long = 0L
+    private var activeRate: Float = 1.0f
+    private var activeFit: String = "contain"
+    private var activeSubSize: Float = 26f
+    private var activeSubColor: Int = Color.WHITE
+    private var activeSniSplit: Boolean = false
+    private var triedSniAutoRetry: Boolean = false
+
     // Deduplication state so we never spam Flutter over MethodChannel when unchanged
     private var lastSentPosSec: Long = -1L
     private var lastSentBufSec: Long = -1L
@@ -319,11 +882,6 @@ private class CineMedia3PlatformView(
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true)
 
-        // Deep lookahead RAM buffer:
-        // - Starts playback in 0.5s (bufferForPlaybackMs = 500)
-        // - Buffers aggressively up to 5 minutes (or 48-112 MB RAM based on device heap) while internet is fast,
-        //   so weak/fluctuating mobile data won't stall every few seconds!
-        // - Keeps 45s back-buffer in RAM for instant 0ms -10s rewinds.
         val maxHeap = Runtime.getRuntime().maxMemory()
         val targetBufferBytes = (maxHeap / 3L)
             .coerceIn(48L * 1024L * 1024L, 112L * 1024L * 1024L)
@@ -402,6 +960,29 @@ private class CineMedia3PlatformView(
             override fun onPlayerError(error: PlaybackException) {
                 if (disposed) return
                 val isNetwork = error.errorCode in 2000..2999
+                // If direct DoH HTTPS hits an ISP SNI/DPI block, auto-retry ONCE with SNI-Split inside Media3!
+                if (isNetwork &&
+                    !activeSniSplit &&
+                    !triedSniAutoRetry &&
+                    activeUrl.startsWith("https://")
+                ) {
+                    triedSniAutoRetry = true
+                    val resumeAt = exoPlayer.currentPosition.coerceAtLeast(activeStartMs)
+                    openMedia(
+                        url = activeUrl,
+                        cacheKey = activeCacheKey,
+                        headers = activeHeaders,
+                        startMs = resumeAt,
+                        rate = activeRate,
+                        vol = currentVolumePercent,
+                        fit = activeFit,
+                        subSize = activeSubSize,
+                        subColor = activeSubColor,
+                        sniSplit = true,
+                        resetRetryFlag = false
+                    )
+                    return
+                }
                 channel.invokeMethod(
                     "onError",
                     mapOf(
@@ -439,8 +1020,9 @@ private class CineMedia3PlatformView(
                 val fit = call.argument<String>("fit") ?: "contain"
                 val subSize = (call.argument<Number>("subSize")?.toFloat() ?: 26f)
                 val subColor = (call.argument<Number>("subColor")?.toInt() ?: Color.WHITE)
+                val sniSplit = call.argument<Boolean>("sniSplit") ?: false
 
-                openMedia(url, cacheKey, headers, startMs, rate, vol, fit, subSize, subColor)
+                openMedia(url, cacheKey, headers, startMs, rate, vol, fit, subSize, subColor, sniSplit, true)
                 result.success(true)
             }
             "playOrPause" -> {
@@ -476,6 +1058,7 @@ private class CineMedia3PlatformView(
             }
             "setRate" -> {
                 val rate = (call.argument<Number>("rate")?.toFloat() ?: 1.0f).coerceIn(0.25f, 4.0f)
+                activeRate = rate
                 exoPlayer.playbackParameters = PlaybackParameters(rate)
                 result.success(null)
             }
@@ -486,12 +1069,15 @@ private class CineMedia3PlatformView(
             }
             "setFit" -> {
                 val fit = call.argument<String>("fit") ?: "contain"
+                activeFit = fit
                 applyFit(fit)
                 result.success(null)
             }
             "setSubStyle" -> {
                 val size = (call.argument<Number>("size")?.toFloat() ?: 26f)
                 val color = (call.argument<Number>("color")?.toInt() ?: Color.WHITE)
+                activeSubSize = size
+                activeSubColor = color
                 applySubStyle(size, color)
                 result.success(null)
             }
@@ -518,11 +1104,24 @@ private class CineMedia3PlatformView(
         vol: Int,
         fit: String,
         subSize: Float,
-        subColor: Int
+        subColor: Int,
+        sniSplit: Boolean,
+        resetRetryFlag: Boolean
     ) {
         if (url.isEmpty()) return
         // Cancel background preloader immediately so active playback gets 100% bandwidth
         CineMedia3Cache.cancelPreload()
+
+        activeUrl = url
+        activeCacheKey = cacheKey
+        activeHeaders = headers
+        activeStartMs = startMs
+        activeRate = rate
+        activeFit = fit
+        activeSubSize = subSize
+        activeSubColor = subColor
+        activeSniSplit = sniSplit
+        if (resetRetryFlag) triedSniAutoRetry = false
 
         detectedHdrTag = ""
         lastSentPosSec = -1L
@@ -538,7 +1137,7 @@ private class CineMedia3PlatformView(
             val localFactory = DefaultDataSource.Factory(context)
             DefaultMediaSourceFactory(localFactory).createMediaSource(MediaItem.fromUri(uri))
         } else {
-            val httpFactory = CineMedia3Cache.buildHttpFactory(headers)
+            val httpFactory = CineMedia3Cache.buildHttpFactory(headers, sniSplit)
             val cacheFactory = CineMedia3Cache.buildCacheDataSourceFactory(context, httpFactory)
             val finalFactory = cacheFactory ?: DefaultDataSource.Factory(context, httpFactory)
             val key = if (cacheKey.isNotEmpty()) cacheKey else url

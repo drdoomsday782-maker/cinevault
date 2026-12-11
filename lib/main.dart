@@ -1,8 +1,9 @@
-// CineVault v10.9.0 — Android Phone + Android TV + Windows Laptop (Native Media3 HDR/DV + 350MB Preload + 144Hz + Cloud Sync)
+// CineVault v11.0.0 — Android Phone + Android TV + Windows Laptop (Native Media3 OkHttp DoH + SNI-Split HDR/DV + 350MB Preload + 144Hz + Cloud Sync)
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 import 'dart:ui';
 
 import 'package:flutter/foundation.dart';
@@ -21,7 +22,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 
 // ================= CONFIG =================
 const String WORKER_URL = 'https://cinevault-v10.bentenallseries.workers.dev';
-const String APP_VERSION = '10.9.2';
+const String APP_VERSION = '11.0.0';
 // ==========================================
 
 class DeviceEnv {
@@ -1393,6 +1394,7 @@ class NativeMediaPreloader {
     required String cacheKey,
     int fileSize = 0,
     int headBytes = 6 * 1024 * 1024,
+    bool sniSplit = false,
   }) async {
     if (!Platform.isAndroid || url.isEmpty || url.startsWith('/')) return;
     final key = cacheKey.isNotEmpty ? cacheKey : url;
@@ -1409,6 +1411,7 @@ class NativeMediaPreloader {
         'cacheKey': key,
         'headBytes': headBytes,
         'fileSize': fileSize,
+        'sniSplit': sniSplit,
       });
     } catch (_) {}
   }
@@ -1510,8 +1513,11 @@ class ResolvePreloadCache {
     unawaited(() async {
       HttpClient? client;
       try {
-        client = HttpClient();
-        client.connectionTimeout = const Duration(seconds: 6);
+        client = DohResolver.createHttpClient(
+          timeout: const Duration(seconds: 6),
+          autoUncompress: false,
+          sniSplit: target.sniSplit,
+        );
         final req = await client.getUrl(Uri.parse(target.url));
         target.headers.forEach((k, v) => req.headers.set(k, v));
         req.headers.set('Range', 'bytes=0-131071');
@@ -1860,6 +1866,7 @@ class ResolvePreloadCache {
         cacheKey: v.directUrl,
         fileSize: v.sizeBytes,
         headBytes: 4 * 1024 * 1024,
+        sniSplit: warm.sniSplit,
       ));
     }
   }
@@ -2458,8 +2465,151 @@ class CineVaultApp extends StatelessWidget {
   }
 }
 
-// ================= IN-APP DoH (1.1.1.1) + LOCALHOST DIRECT BRIDGE =================
-// Bypasses Jio/Airtel/ISP DNS blocks on Windows Laptop, Android TV & Phone WITHOUT changing OS DNS!
+// ================= IN-APP MULTI-DoH + TLS SNI-SPLIT + LOCALHOST DIRECT BRIDGE =================
+// Bypasses Jio/Airtel DNS + SNI/DPI blocks on Windows Laptop, Android TV & Phone WITHOUT changing OS DNS!
+
+class DohResolvedUrl {
+  final String finalUrl;
+  final bool reachable;
+  final bool usedSniSplit;
+  const DohResolvedUrl(this.finalUrl, this.reachable, {this.usedSniSplit = false});
+}
+
+class _SniSplitTunnel {
+  // Opens a 100% standard loopback TCP socket that splits ONLY the first TLS ClientHello (0x16)
+  // into 3 TCP segments with TCP_NODELAY before forwarding to (target, port).
+  static Future<ConnectionTask<Socket>> startConnect(Object target, int port) async {
+    final srv = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final localPort = srv.port;
+    bool cancelled = false;
+    Socket? acceptedLocal;
+    Socket? remoteSock;
+
+    final acceptTimer = Timer(const Duration(seconds: 12), () {
+      try {
+        srv.close();
+      } catch (_) {}
+    });
+
+    unawaited(() async {
+      try {
+        final local = await srv.first;
+        acceptTimer.cancel();
+        try {
+          await srv.close();
+        } catch (_) {}
+        if (cancelled) {
+          local.destroy();
+          return;
+        }
+        acceptedLocal = local;
+        try {
+          local.setOption(SocketOption.tcpNoDelay, true);
+        } catch (_) {}
+
+        final remote = await Socket.connect(
+          target,
+          port,
+          timeout: const Duration(seconds: 10),
+        );
+        if (cancelled) {
+          remote.destroy();
+          local.destroy();
+          return;
+        }
+        remoteSock = remote;
+        try {
+          remote.setOption(SocketOption.tcpNoDelay, true);
+        } catch (_) {}
+
+        bool firstPacket = true;
+        final upSub = local.listen(
+          (Uint8List data) async {
+            if (firstPacket && data.length > 20 && data[0] == 0x16) {
+              firstPacket = false;
+              try {
+                remote.add(data.sublist(0, 2));
+                await remote.flush();
+                await Future<void>.delayed(const Duration(milliseconds: 3));
+                final cut2 = min(20, data.length);
+                remote.add(data.sublist(2, cut2));
+                await remote.flush();
+                await Future<void>.delayed(const Duration(milliseconds: 3));
+                if (cut2 < data.length) {
+                  remote.add(data.sublist(cut2));
+                  await remote.flush();
+                }
+              } catch (_) {
+                remote.destroy();
+                local.destroy();
+              }
+            } else {
+              firstPacket = false;
+              try {
+                remote.add(data);
+              } catch (_) {
+                remote.destroy();
+                local.destroy();
+              }
+            }
+          },
+          onDone: () {
+            try {
+              remote.close();
+            } catch (_) {}
+          },
+          onError: (_) {
+            remote.destroy();
+            local.destroy();
+          },
+          cancelOnError: true,
+        );
+
+        remote.listen(
+          (Uint8List data) {
+            try {
+              local.add(data);
+            } catch (_) {
+              remote.destroy();
+              local.destroy();
+            }
+          },
+          onDone: () {
+            try {
+              local.close();
+            } catch (_) {}
+            unawaited(upSub.cancel());
+          },
+          onError: (_) {
+            local.destroy();
+            remote.destroy();
+            unawaited(upSub.cancel());
+          },
+          cancelOnError: true,
+        );
+      } catch (_) {
+        acceptTimer.cancel();
+        try {
+          await srv.close();
+        } catch (_) {}
+        acceptedLocal?.destroy();
+        remoteSock?.destroy();
+      }
+    }());
+
+    final clientTask = await Socket.startConnect(InternetAddress.loopbackIPv4, localPort);
+    return ConnectionTask.fromSocket<Socket>(clientTask.socket, () {
+      cancelled = true;
+      acceptTimer.cancel();
+      clientTask.cancel();
+      try {
+        srv.close();
+      } catch (_) {}
+      acceptedLocal?.destroy();
+      remoteSock?.destroy();
+    });
+  }
+}
 
 class DohResolver {
   static final Map<String, String> _ipCache = {};
@@ -2469,6 +2619,17 @@ class DohResolver {
 
   static bool _isIpLiteral(String host) {
     return InternetAddress.tryParse(host) != null;
+  }
+
+  static bool _isBogusSinkholeIp(String ip) {
+    final s = ip.trim();
+    return s.isEmpty ||
+        s == '0.0.0.0' ||
+        s == '::' ||
+        s == '::1' ||
+        s.startsWith('127.') ||
+        s == '49.44.79.236' ||
+        s.startsWith('49.44.147.');
   }
 
   static Future<String?> resolveHost(String host) async {
@@ -2498,43 +2659,67 @@ class DohResolver {
     }
   }
 
-  static Future<String?> _queryDohEndpoints(String host) async {
-    final endpoints = <String>[
-      'https://1.1.1.1/dns-query?name=${Uri.encodeComponent(host)}&type=A',
-      'https://1.0.0.1/dns-query?name=${Uri.encodeComponent(host)}&type=A',
-      'https://dns.google/resolve?name=${Uri.encodeComponent(host)}&type=A',
-    ];
-    for (final ep in endpoints) {
-      final client = HttpClient();
-      client.connectionTimeout = const Duration(seconds: 4);
-      try {
-        final req = await client.getUrl(Uri.parse(ep)).timeout(const Duration(seconds: 4));
-        req.headers.set('Accept', 'application/dns-json');
-        final res = await req.close().timeout(const Duration(seconds: 4));
-        if (res.statusCode == 200) {
-          final body = await res.transform(utf8.decoder).join().timeout(const Duration(seconds: 3));
-          final data = toMapSafe(jsonDecode(body));
-          final answers = toMapListSafe(data['Answer']);
-          for (final a in answers) {
-            if (toIntSafe(a['type'], 0) == 1) {
-              final ip = toStrSafe(a['data']).trim();
-              if (InternetAddress.tryParse(ip) != null) {
-                return ip;
-              }
+  static Future<String?> _querySingleDoh(String ep, {int wantType = 1}) async {
+    final client = HttpClient();
+    client.connectionTimeout = const Duration(seconds: 3);
+    try {
+      final req = await client.getUrl(Uri.parse(ep)).timeout(const Duration(seconds: 3));
+      req.headers.set('Accept', 'application/dns-json');
+      final res = await req.close().timeout(const Duration(seconds: 3));
+      if (res.statusCode == 200) {
+        final body = await res.transform(utf8.decoder).join().timeout(const Duration(seconds: 3));
+        final data = toMapSafe(jsonDecode(body));
+        final answers = toMapListSafe(data['Answer']);
+        for (final a in answers) {
+          if (toIntSafe(a['type'], 0) == wantType) {
+            final ip = toStrSafe(a['data']).trim();
+            if (!_isBogusSinkholeIp(ip) && InternetAddress.tryParse(ip) != null) {
+              return ip;
             }
           }
         }
-      } catch (_) {
-      } finally {
-        client.close(force: true);
       }
+    } catch (_) {
+    } finally {
+      client.close(force: true);
     }
+    return null;
+  }
+
+  static Future<String?> _queryDohEndpoints(String host) async {
+    final qHost = Uri.encodeComponent(host);
+    // Wave 1: Race Cloudflare 1.1.1.1 + Google 8.8.8.8 (IP literals -> bypasses ISP DNS completely!)
+    final wave1 = await Future.wait<String?>([
+      _querySingleDoh('https://1.1.1.1/dns-query?name=$qHost&type=A'),
+      _querySingleDoh('https://8.8.8.8/resolve?name=$qHost&type=A'),
+    ]);
+    for (final ip in wave1) {
+      if (ip != null && ip.isNotEmpty) return ip;
+    }
+
+    // Wave 2: Secondary DoH + Unblockable Cloudflare Worker /doh fallback
+    final fallbacks = <String>[
+      'https://1.0.0.1/dns-query?name=$qHost&type=A',
+      'https://dns.google/resolve?name=$qHost&type=A',
+      'https://cloudflare-dns.com/dns-query?name=$qHost&type=A',
+      '$WORKER_URL/doh?name=$qHost&type=A',
+    ];
+    for (final ep in fallbacks) {
+      final ip = await _querySingleDoh(ep);
+      if (ip != null && ip.isNotEmpty) return ip;
+    }
+
+    // Wave 3: IPv6 AAAA fallback via Worker /doh (for IPv6-only networks)
+    final ip6 = await _querySingleDoh('$WORKER_URL/doh?name=$qHost&type=AAAA', wantType: 28);
+    if (ip6 != null && ip6.isNotEmpty) return ip6;
+
     return null;
   }
 
   static HttpClient createHttpClient({
     Duration timeout = const Duration(seconds: 10),
     bool autoUncompress = true,
+    bool sniSplit = false,
   }) {
     final client = HttpClient();
     client.connectionTimeout = timeout;
@@ -2546,7 +2731,10 @@ class DohResolver {
       final Object target = (dohIp != null && dohIp.isNotEmpty)
           ? (InternetAddress.tryParse(dohIp) ?? host)
           : host;
-      final task = await Socket.startConnect(target, port);
+      final bool useSplit = sniSplit && uri.scheme == 'https' && port == 443 && host != '127.0.0.1';
+      final task = useSplit
+          ? await _SniSplitTunnel.startConnect(target, port)
+          : await Socket.startConnect(target, port);
       if (uri.scheme == 'https') {
         final Future<Socket> secureFut = task.socket.then<Socket>((sock) {
           return SecureSocket.secure(sock, host: host);
@@ -2558,34 +2746,69 @@ class DohResolver {
     return client;
   }
 
-  static Future<bool> probeWithDoh(
+  static Future<DohResolvedUrl> _probeOnce(
     String url,
     Map<String, String> headers, {
-    Duration timeout = const Duration(milliseconds: 3500),
+    required bool sniSplit,
+    required Duration timeout,
   }) async {
-    final client = createHttpClient(timeout: timeout);
+    String current = url;
+    final client = createHttpClient(timeout: timeout, autoUncompress: false, sniSplit: sniSplit);
     try {
-      final req = await client.getUrl(Uri.parse(url)).timeout(timeout);
-      headers.forEach((k, v) => req.headers.set(k, v));
-      req.headers.set('Range', 'bytes=0-1023');
-      final res = await req.close().timeout(timeout);
-      try {
-        await res.drain<void>().timeout(const Duration(milliseconds: 1000));
-      } catch (_) {}
-      return res.statusCode == 200 || res.statusCode == 206;
+      for (int hop = 0; hop < 6; hop++) {
+        final req = await client.getUrl(Uri.parse(current)).timeout(timeout);
+        req.followRedirects = false;
+        headers.forEach((k, v) => req.headers.set(k, v));
+        req.headers.set('Range', 'bytes=0-1023');
+        req.headers.set('Accept-Encoding', 'identity');
+        final res = await req.close().timeout(timeout);
+        final code = res.statusCode;
+        if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+          final loc = res.headers.value(HttpHeaders.locationHeader) ?? '';
+          try {
+            await res.drain<void>().timeout(const Duration(milliseconds: 800));
+          } catch (_) {}
+          if (loc.isEmpty) return DohResolvedUrl(current, false, usedSniSplit: sniSplit);
+          current = Uri.parse(current).resolve(loc.trim()).toString();
+          continue;
+        }
+        try {
+          await res.drain<void>().timeout(const Duration(milliseconds: 900));
+        } catch (_) {}
+        if (code == 200 || code == 206 || code == 416) {
+          return DohResolvedUrl(current, true, usedSniSplit: sniSplit);
+        }
+        return DohResolvedUrl(current, false, usedSniSplit: sniSplit);
+      }
+      return DohResolvedUrl(current, false, usedSniSplit: sniSplit);
     } catch (_) {
-      return false;
+      return DohResolvedUrl(current, false, usedSniSplit: sniSplit);
     } finally {
       client.close(force: true);
     }
+  }
+
+  // Follows 301/302/303/307/308 redirects using DoH (plain first, then SNI-Split if ISP DPI blocks TLS!)
+  static Future<DohResolvedUrl> resolveFinalAndProbeWithDoh(
+    String url,
+    Map<String, String> headers, {
+    bool preferSniSplit = false,
+    Duration timeout = const Duration(milliseconds: 5200),
+  }) async {
+    if (!preferSniSplit) {
+      final plain = await _probeOnce(url, headers, sniSplit: false, timeout: timeout);
+      if (plain.reachable) return plain;
+    }
+    return await _probeOnce(url, headers, sniSplit: true, timeout: timeout);
   }
 }
 
 class _BridgeEntry {
   final String url;
   final Map<String, String> headers;
+  final bool sniSplit;
   final int createdMs;
-  _BridgeEntry(this.url, this.headers, this.createdMs);
+  _BridgeEntry(this.url, this.headers, this.sniSplit, this.createdMs);
 }
 
 class LocalDohStreamBridge {
@@ -2622,12 +2845,14 @@ class LocalDohStreamBridge {
       _routes[token] = _BridgeEntry(
         target.url,
         Map<String, String>.from(target.headers),
+        target.sniSplit,
         DateTime.now().millisecondsSinceEpoch,
       );
       return StreamTarget(
         'http://127.0.0.1:$_port/s/$token',
         const <String, String>{},
         target.modeLabel,
+        sniSplit: target.sniSplit,
       );
     } catch (_) {
       return target;
@@ -2652,21 +2877,49 @@ class LocalDohStreamBridge {
     final client = DohResolver.createHttpClient(
       timeout: const Duration(seconds: 15),
       autoUncompress: false,
+      sniSplit: entry.sniSplit,
     );
     bool headersSent = false;
     try {
-      final upstreamReq = await client
-          .openUrl(req.method == 'HEAD' ? 'HEAD' : 'GET', Uri.parse(entry.url))
-          .timeout(const Duration(seconds: 15));
-      upstreamReq.followRedirects = true;
-      entry.headers.forEach((k, v) => upstreamReq.headers.set(k, v));
+      final method = req.method == 'HEAD' ? 'HEAD' : 'GET';
       final range = req.headers.value(HttpHeaders.rangeHeader);
-      if (range != null && range.isNotEmpty) {
-        upstreamReq.headers.set(HttpHeaders.rangeHeader, range);
-      }
-      upstreamReq.headers.set('Accept-Encoding', 'identity');
+      String currentUrl = entry.url;
+      HttpClientResponse? upstreamRes;
 
-      final upstreamRes = await upstreamReq.close().timeout(const Duration(seconds: 20));
+      for (int hop = 0; hop < 6; hop++) {
+        final upstreamReq = await client
+            .openUrl(method, Uri.parse(currentUrl))
+            .timeout(const Duration(seconds: 15));
+        upstreamReq.followRedirects = false;
+        entry.headers.forEach((k, v) => upstreamReq.headers.set(k, v));
+        if (range != null && range.isNotEmpty) {
+          upstreamReq.headers.set(HttpHeaders.rangeHeader, range);
+        }
+        upstreamReq.headers.set('Accept-Encoding', 'identity');
+        final res = await upstreamReq.close().timeout(const Duration(seconds: 20));
+        final code = res.statusCode;
+        if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+          final loc = res.headers.value(HttpHeaders.locationHeader) ?? '';
+          try {
+            await res.drain<void>().timeout(const Duration(milliseconds: 800));
+          } catch (_) {}
+          if (loc.isEmpty) {
+            upstreamRes = res;
+            break;
+          }
+          currentUrl = Uri.parse(currentUrl).resolve(loc.trim()).toString();
+          continue;
+        }
+        upstreamRes = res;
+        break;
+      }
+
+      if (upstreamRes == null) {
+        req.response.statusCode = HttpStatus.badGateway;
+        await req.response.close();
+        return;
+      }
+
       req.response.statusCode = upstreamRes.statusCode;
       req.response.bufferOutput = false;
 
@@ -2687,13 +2940,17 @@ class LocalDohStreamBridge {
       }
 
       headersSent = true;
-      if (req.method == 'HEAD') {
+      if (method == 'HEAD') {
         try {
           await upstreamRes.drain<void>();
         } catch (_) {}
         await req.response.close();
       } else {
-        await upstreamRes.pipe(req.response);
+        await for (final chunk in upstreamRes) {
+          req.response.add(chunk);
+          await req.response.flush();
+        }
+        await req.response.close();
       }
     } catch (_) {
       try {
@@ -2714,7 +2971,8 @@ class StreamTarget {
   final String url;
   final Map<String, String> headers;
   final String modeLabel;
-  StreamTarget(this.url, this.headers, this.modeLabel);
+  final bool sniSplit;
+  StreamTarget(this.url, this.headers, this.modeLabel, {this.sniSplit = false});
 }
 
 // ================= HIDDEN ANDROID WEBVIEW CLOUDFLARE BYPASS =================
@@ -2801,6 +3059,8 @@ class BuzzWebViewResolver extends ChangeNotifier {
             if (u == 'about:blank' ||
                 u.contains('buzzheavier.com') ||
                 u.contains('bzzhr.co') ||
+                u.contains('bzzhr.to') ||
+                u.contains('fuckingfast.net') ||
                 u.contains('trashbytes.net') ||
                 u.contains('cloudflare.com')) {
               return NavigationDecision.navigate;
@@ -2994,27 +3254,32 @@ class BuzzWebViewResolver extends ChangeNotifier {
     // Give Flutter one frame to mount the hidden WebViewWidget if it was just created
     await Future<void>.delayed(const Duration(milliseconds: 80));
 
-    final comp = Completer<BuzzWebViewResult?>();
-    _activeCompleter = comp;
-    _activeBzId = bzId;
+    // Try bzzhr.co FIRST (official mirror rarely blocked by Jio/Airtel System DNS!), then buzzheavier.com
+    for (final host in const ['bzzhr.co', 'buzzheavier.com']) {
+      final comp = Completer<BuzzWebViewResult?>();
+      _activeCompleter = comp;
+      _activeBzId = bzId;
 
-    final pageUrl = 'https://buzzheavier.com/$bzId';
-    _pollTimer?.cancel();
-    _pollTimer = Timer.periodic(const Duration(milliseconds: 350), (_) {
-      _injectProbe(bzId);
-    });
-    _timeoutTimer?.cancel();
-    _timeoutTimer = Timer(const Duration(seconds: 16), () {
-      _finishActive(null);
-    });
+      final pageUrl = 'https://$host/$bzId';
+      _pollTimer?.cancel();
+      _pollTimer = Timer.periodic(const Duration(milliseconds: 350), (_) {
+        _injectProbe(bzId);
+      });
+      _timeoutTimer?.cancel();
+      _timeoutTimer = Timer(const Duration(seconds: 9), () {
+        _finishActive(null);
+      });
 
-    try {
-      await _controller!.loadRequest(Uri.parse(pageUrl));
-    } catch (_) {
-      _finishActive(null);
+      try {
+        await _controller!.loadRequest(Uri.parse(pageUrl));
+      } catch (_) {
+        _finishActive(null);
+      }
+
+      final res = await comp.future;
+      if (res != null && res.url.isNotEmpty) return res;
     }
-
-    return comp.future;
+    return null;
   }
 }
 
@@ -3071,12 +3336,20 @@ class _BuzzWebViewHostState extends State<BuzzWebViewHost> {
 
 class HybridEngine {
   static const String _ua =
-      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36';
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
+  static const String _desktopUa =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  static const List<String> _buzzMirrors = ['bzzhr.co', 'buzzheavier.com', 'fuckingfast.net'];
+  static const MethodChannel _nativeProbe = MethodChannel('cinevault/media3_probe');
+  static Future<void> _winCdpQueue = Future<void>.value();
+  static String lastDiag = '';
 
   static bool isBuzzheavierUrl(String url) {
     final low = url.toLowerCase();
     return low.contains('buzzheavier.com/') ||
         low.contains('bzzhr.co/') ||
+        low.contains('bzzhr.to/') ||
+        low.contains('fuckingfast.net/') ||
         low.contains('trashbytes.net/') ||
         low.startsWith('bz://');
   }
@@ -3086,7 +3359,7 @@ class HybridEngine {
       return url.substring(5).split('/').first.split('?').first.trim();
     }
     final m = RegExp(
-      r'(?:buzzheavier\.com|bzzhr\.co|trashbytes\.net)/(?:f/)?([a-zA-Z0-9_-]+)',
+      r'(?:buzzheavier\.com|bzzhr\.co|bzzhr\.to|fuckingfast\.net|trashbytes\.net)/(?:f/)?([a-zA-Z0-9_-]+)',
       caseSensitive: false,
     ).firstMatch(url);
     return m?.group(1) ?? '';
@@ -3101,7 +3374,11 @@ class HybridEngine {
     if (parsed == null) return true;
     final host = parsed.host.toLowerCase();
     final path = parsed.path.replaceAll(RegExp(r'/+$'), '').toLowerCase();
-    if (host == 'buzzheavier.com' || host == 'www.buzzheavier.com' || host == 'bzzhr.co') {
+    if (host == 'buzzheavier.com' ||
+        host == 'www.buzzheavier.com' ||
+        host == 'bzzhr.co' ||
+        host == 'bzzhr.to' ||
+        host == 'fuckingfast.net') {
       if (path.isEmpty ||
           path == '/${bzId.toLowerCase()}' ||
           path == '/f/${bzId.toLowerCase()}' ||
@@ -3117,221 +3394,248 @@ class HybridEngine {
     return false;
   }
 
-  static Future<String?> _tryFastHttpWithCachedCookie(String bzId) async {
-    final resolver = BuzzWebViewResolver.instance;
-    if (!resolver.hasFreshCookie) return null;
-
-    final ua = resolver.cachedUa.isNotEmpty ? resolver.cachedUa : _ua;
-    final cookie = resolver.cachedCookie;
-    final pageUrl = 'https://buzzheavier.com/$bzId';
-
-    final client = DohResolver.createHttpClient(timeout: const Duration(seconds: 6));
-    try {
-      // Step 1: Load file page using cached cf_clearance cookie to get exact hx-get path
-      final pageReq = await client.getUrl(Uri.parse(pageUrl));
-      pageReq.headers.set('User-Agent', ua);
-      pageReq.headers.set('Cookie', cookie);
-      final pageRes = await pageReq.close().timeout(const Duration(seconds: 6));
-      if (pageRes.statusCode != 200) {
-        try {
-          await pageRes.drain<void>().timeout(const Duration(seconds: 1));
-        } catch (_) {}
-        return null;
-      }
-      final html = await pageRes.transform(utf8.decoder).join().timeout(const Duration(seconds: 4));
-      if (html.toLowerCase().contains('just a moment') || html.toLowerCase().contains('cf-challenge')) {
-        return null;
-      }
-
-      String dlPath = '/$bzId/download';
-      final hxMatch = RegExp('''hx-get=["']([^"']*download[^"']*)["']''', caseSensitive: false).firstMatch(html);
-      if (hxMatch != null && (hxMatch.group(1) ?? '').isNotEmpty) {
-        dlPath = hxMatch.group(1)!;
-      }
-      String dlUrl = dlPath.trim();
-      if (dlUrl.startsWith('//')) {
-        dlUrl = 'https:$dlUrl';
-      } else if (dlUrl.startsWith('/')) {
-        dlUrl = 'https://buzzheavier.com$dlUrl';
-      }
-
-      // Step 2: Request /download with hx-request + cached cookie
-      final dlReq = await client.getUrl(Uri.parse(dlUrl));
-      dlReq.followRedirects = false;
-      dlReq.headers.set('User-Agent', ua);
-      dlReq.headers.set('Cookie', cookie);
-      dlReq.headers.set('Referer', pageUrl);
-      dlReq.headers.set('hx-request', 'true');
-      dlReq.headers.set('hx-current-url', pageUrl);
-      final dlRes = await dlReq.close().timeout(const Duration(seconds: 6));
-      String body = '';
-      try {
-        body = await dlRes.transform(utf8.decoder).join().timeout(const Duration(seconds: 2));
-      } catch (_) {}
-
-      String? redirect = dlRes.headers.value('hx-redirect') ??
-          dlRes.headers.value('hx-location') ??
-          dlRes.headers.value('location');
-      if ((redirect == null || redirect.trim().isEmpty) && body.isNotEmpty) {
-        final hrefMatch = RegExp('''href=["']([^"']+)["']''', caseSensitive: false).firstMatch(body);
-        if (hrefMatch != null) redirect = hrefMatch.group(1);
-      }
-      if (redirect == null || redirect.trim().isEmpty) return null;
-      redirect = redirect.trim();
-      if (redirect.startsWith('//')) {
-        redirect = 'https:$redirect';
-      } else if (redirect.startsWith('/')) {
-        redirect = 'https://buzzheavier.com$redirect';
-      }
-      if (isInvalidBuzzRedirect(redirect, bzId)) return null;
-      return redirect;
-    } catch (_) {
-      return null;
-    } finally {
-      client.close(force: true);
-    }
-  }
-
-  static const String _desktopUa =
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-  static Future<void> _winCdpQueue = Future<void>.value();
-
-  static String? _extractRedirectFromRaw(String? raw, String bzId) {
+  static String? _extractRedirectFromRaw(String? raw, String bzId, String baseHost) {
     if (raw == null || raw.trim().isEmpty) return null;
     var r = raw.trim();
     if (r.startsWith('//')) {
       r = 'https:$r';
     } else if (r.startsWith('/')) {
-      r = 'https://buzzheavier.com$r';
+      r = 'https://$baseHost$r';
     }
     return isInvalidBuzzRedirect(r, bzId) ? null : r;
   }
 
-  // Layer 1 (Windows): Fast Direct HTMX /download + Page HTML fallback
-  static Future<StreamTarget?> _tryWindowsDirectHttp(String bzId) async {
-    final pageUrl = 'https://buzzheavier.com/$bzId';
-    final directDlUrl = '$pageUrl/download';
-    final client = DohResolver.createHttpClient(timeout: const Duration(seconds: 7));
+  // Android Native OkHttp Multi-DoH + TLS ClientHello SNI-Split resolver (100% OS-DNS-free!)
+  static Future<StreamTarget?> _tryAndroidNativeOkHttpResolve(String bzId) async {
+    if (!Platform.isAndroid) return null;
     try {
-      // Fast Shot A: Call /download directly with HX-Request headers (matches Worker fast path)
-      try {
-        final fastReq = await client.getUrl(Uri.parse(directDlUrl));
-        fastReq.followRedirects = false;
-        fastReq.headers.set('User-Agent', _desktopUa);
-        fastReq.headers.set('Accept', '*/*');
-        fastReq.headers.set('Referer', pageUrl);
-        fastReq.headers.set('HX-Request', 'true');
-        fastReq.headers.set('HX-Current-URL', pageUrl);
-        final fastRes = await fastReq.close().timeout(const Duration(seconds: 6));
-        final fastCookie = fastRes.cookies.map((c) => '${c.name}=${c.value}').join('; ');
-        String fastBody = '';
-        try {
-          fastBody = await fastRes.transform(utf8.decoder).join().timeout(const Duration(seconds: 2));
-        } catch (_) {}
-        String? fastRedir = fastRes.headers.value('hx-redirect') ??
-            fastRes.headers.value('hx-location') ??
-            fastRes.headers.value('location');
-        if ((fastRedir == null || fastRedir.trim().isEmpty) && fastBody.isNotEmpty) {
-          final m = RegExp('''href=["']([^"']+)["']''', caseSensitive: false).firstMatch(fastBody);
-          if (m != null) fastRedir = m.group(1);
-        }
-        final cleanFast = _extractRedirectFromRaw(fastRedir, bzId);
-        if (cleanFast != null) {
-          return StreamTarget(
-            cleanFast,
-            {
-              'User-Agent': _desktopUa,
-              'Referer': pageUrl,
-              if (fastCookie.isNotEmpty) 'Cookie': fastCookie,
-            },
-            'BUZZ DIRECT',
-          );
-        }
-      } catch (_) {}
-
-      // Fast Shot B: Load file page first, extract cookies + exact hx-get path, then request /download
-      final pageReq = await client.getUrl(Uri.parse(pageUrl));
-      pageReq.headers.set('User-Agent', _desktopUa);
-      pageReq.headers.set('Accept', 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8');
-      pageReq.headers.set('Accept-Language', 'en-US,en;q=0.9');
-      final pageRes = await pageReq.close().timeout(const Duration(seconds: 7));
-      if (pageRes.statusCode != 200) {
-        try {
-          await pageRes.drain<void>().timeout(const Duration(seconds: 1));
-        } catch (_) {}
-        return null;
-      }
-      final cookieStr = pageRes.cookies.map((c) => '${c.name}=${c.value}').join('; ');
-      final html = await pageRes.transform(utf8.decoder).join().timeout(const Duration(seconds: 5));
-      final lowHtml = html.toLowerCase();
-      if (lowHtml.contains('just a moment') || lowHtml.contains('cf-challenge') || lowHtml.contains('cf-turnstile')) {
-        return null;
-      }
-
-      String dlPath = '/$bzId/download';
-      final hxMatch = RegExp('''hx-get=["']([^"']*download[^"']*)["']''', caseSensitive: false).firstMatch(html);
-      if (hxMatch != null && (hxMatch.group(1) ?? '').isNotEmpty) {
-        dlPath = hxMatch.group(1)!;
-      }
-      String dlUrl = dlPath.trim();
-      if (dlUrl.startsWith('//')) {
-        dlUrl = 'https:$dlUrl';
-      } else if (dlUrl.startsWith('/')) {
-        dlUrl = 'https://buzzheavier.com$dlUrl';
-      }
-
-      final dlReq = await client.getUrl(Uri.parse(dlUrl));
-      dlReq.followRedirects = false;
-      dlReq.headers.set('User-Agent', _desktopUa);
-      if (cookieStr.isNotEmpty) dlReq.headers.set('Cookie', cookieStr);
-      dlReq.headers.set('Referer', pageUrl);
-      dlReq.headers.set('HX-Request', 'true');
-      dlReq.headers.set('HX-Current-URL', pageUrl);
-      dlReq.headers.set('X-Requested-With', 'XMLHttpRequest');
-      final dlRes = await dlReq.close().timeout(const Duration(seconds: 7));
-      String body = '';
-      try {
-        body = await dlRes.transform(utf8.decoder).join().timeout(const Duration(seconds: 2));
-      } catch (_) {}
-
-      String? redirect = dlRes.headers.value('hx-redirect') ??
-          dlRes.headers.value('hx-location') ??
-          dlRes.headers.value('location');
-      if ((redirect == null || redirect.trim().isEmpty) && body.isNotEmpty) {
-        final hrefMatch = RegExp('''href=["']([^"']+)["']''', caseSensitive: false).firstMatch(body);
-        if (hrefMatch != null) redirect = hrefMatch.group(1);
-      }
-      final clean = _extractRedirectFromRaw(redirect, bzId);
-      if (clean == null) return null;
+      final raw = await _nativeProbe.invokeMethod<dynamic>('resolveBuzzDirect', {
+        'bzId': bzId,
+        'userAgent': _ua,
+      }).timeout(const Duration(seconds: 22));
+      final data = toMapSafe(raw);
+      if (data['ok'] != true) return null;
+      final url = toStrSafe(data['url']).trim();
+      if (url.isEmpty) return null;
+      final referer = toStrSafe(data['referer'], 'https://bzzhr.co/$bzId');
+      final cookie = toStrSafe(data['cookie']).trim();
+      final ua = toStrSafe(data['ua'], _ua);
+      final sniSplit = data['sniSplit'] == true;
       return StreamTarget(
-        clean,
+        url,
         {
-          'User-Agent': _desktopUa,
-          'Referer': pageUrl,
-          if (cookieStr.isNotEmpty) 'Cookie': cookieStr,
+          'User-Agent': ua,
+          'Referer': referer,
+          if (cookie.isNotEmpty) 'Cookie': cookie,
         },
         'BUZZ DIRECT',
+        sniSplit: sniSplit,
       );
     } catch (_) {
       return null;
-    } finally {
-      client.close(force: true);
     }
   }
 
-  // Layer 2 (Windows): Built-in Windows System32 curl.exe (uses Windows Schannel TLS, bypasses Dart TLS blocks!)
+  static Future<String?> _tryFastHttpWithCachedCookie(String bzId) async {
+    final resolver = BuzzWebViewResolver.instance;
+    if (!resolver.hasFreshCookie) return null;
+
+    final ua = resolver.cachedUa.isNotEmpty ? resolver.cachedUa : (Platform.isWindows ? _desktopUa : _ua);
+    final cookie = resolver.cachedCookie;
+
+    for (final host in const ['bzzhr.co', 'buzzheavier.com']) {
+      final pageUrl = 'https://$host/$bzId';
+      final client = DohResolver.createHttpClient(timeout: const Duration(seconds: 6));
+      try {
+        final pageReq = await client.getUrl(Uri.parse(pageUrl));
+        pageReq.headers.set('User-Agent', ua);
+        pageReq.headers.set('Cookie', cookie);
+        final pageRes = await pageReq.close().timeout(const Duration(seconds: 6));
+        if (pageRes.statusCode != 200) {
+          try {
+            await pageRes.drain<void>().timeout(const Duration(seconds: 1));
+          } catch (_) {}
+          continue;
+        }
+        final html = await pageRes.transform(utf8.decoder).join().timeout(const Duration(seconds: 4));
+        if (html.toLowerCase().contains('just a moment') || html.toLowerCase().contains('cf-challenge')) {
+          continue;
+        }
+
+        String dlPath = '/$bzId/download';
+        final hxMatch = RegExp('''hx-get=["']([^"']*download[^"']*)["']''', caseSensitive: false).firstMatch(html);
+        if (hxMatch != null && (hxMatch.group(1) ?? '').isNotEmpty) {
+          dlPath = hxMatch.group(1)!;
+        }
+        String dlUrl = dlPath.trim();
+        if (dlUrl.startsWith('//')) {
+          dlUrl = 'https:$dlUrl';
+        } else if (dlUrl.startsWith('/')) {
+          dlUrl = 'https://$host$dlUrl';
+        }
+
+        final dlReq = await client.getUrl(Uri.parse(dlUrl));
+        dlReq.followRedirects = false;
+        dlReq.headers.set('User-Agent', ua);
+        dlReq.headers.set('Cookie', cookie);
+        dlReq.headers.set('Referer', pageUrl);
+        dlReq.headers.set('HX-Request', 'true');
+        dlReq.headers.set('HX-Current-URL', pageUrl);
+        final dlRes = await dlReq.close().timeout(const Duration(seconds: 6));
+        String body = '';
+        try {
+          body = await dlRes.transform(utf8.decoder).join().timeout(const Duration(seconds: 2));
+        } catch (_) {}
+
+        String? redirect = dlRes.headers.value('hx-redirect') ??
+            dlRes.headers.value('hx-location') ??
+            dlRes.headers.value('location');
+        if ((redirect == null || redirect.trim().isEmpty) && body.isNotEmpty) {
+          final hrefMatch = RegExp('''href=["']([^"']+)["']''', caseSensitive: false).firstMatch(body);
+          if (hrefMatch != null) redirect = hrefMatch.group(1);
+        }
+        final clean = _extractRedirectFromRaw(redirect, bzId, host);
+        if (clean != null) return clean;
+      } catch (_) {
+      } finally {
+        client.close(force: true);
+      }
+    }
+    return null;
+  }
+
+  // Layer 1 (Dart Multi-DoH + Optional SNI-Split): Fast Direct HTMX /download + Page HTML fallback
+  static Future<StreamTarget?> _tryDirectDohBuzzHttp(String bzId, {bool sniSplit = false}) async {
+    final activeUa = Platform.isWindows ? _desktopUa : _ua;
+    for (final host in _buzzMirrors) {
+      final pageUrl = 'https://$host/$bzId';
+      final directDlUrl = '$pageUrl/download';
+      final client = DohResolver.createHttpClient(timeout: const Duration(seconds: 6), sniSplit: sniSplit);
+      try {
+        // Fast Shot A: Call /download directly with HX-Request headers
+        try {
+          final fastReq = await client.getUrl(Uri.parse(directDlUrl));
+          fastReq.followRedirects = false;
+          fastReq.headers.set('User-Agent', activeUa);
+          fastReq.headers.set('Accept', '*/*');
+          fastReq.headers.set('Referer', pageUrl);
+          fastReq.headers.set('HX-Request', 'true');
+          fastReq.headers.set('HX-Current-URL', pageUrl);
+          final fastRes = await fastReq.close().timeout(const Duration(seconds: 5));
+          final fastCookie = fastRes.cookies.map((c) => '${c.name}=${c.value}').join('; ');
+          String fastBody = '';
+          try {
+            fastBody = await fastRes.transform(utf8.decoder).join().timeout(const Duration(seconds: 2));
+          } catch (_) {}
+          String? fastRedir = fastRes.headers.value('hx-redirect') ??
+              fastRes.headers.value('hx-location') ??
+              fastRes.headers.value('location');
+          if ((fastRedir == null || fastRedir.trim().isEmpty) && fastBody.isNotEmpty) {
+            final m = RegExp('''href=["']([^"']+)["']''', caseSensitive: false).firstMatch(fastBody);
+            if (m != null) fastRedir = m.group(1);
+          }
+          final cleanFast = _extractRedirectFromRaw(fastRedir, bzId, host);
+          if (cleanFast != null) {
+            return StreamTarget(
+              cleanFast,
+              {
+                'User-Agent': activeUa,
+                'Referer': pageUrl,
+                if (fastCookie.isNotEmpty) 'Cookie': fastCookie,
+              },
+              'BUZZ DIRECT',
+              sniSplit: sniSplit,
+            );
+          }
+        } catch (_) {}
+
+        // Fast Shot B: Load file page first, extract cookies + exact hx-get path, then request /download
+        final pageReq = await client.getUrl(Uri.parse(pageUrl));
+        pageReq.headers.set('User-Agent', activeUa);
+        pageReq.headers.set('Accept', 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8');
+        pageReq.headers.set('Accept-Language', 'en-US,en;q=0.9');
+        final pageRes = await pageReq.close().timeout(const Duration(seconds: 6));
+        if (pageRes.statusCode != 200) {
+          try {
+            await pageRes.drain<void>().timeout(const Duration(seconds: 1));
+          } catch (_) {}
+          continue;
+        }
+        final cookieStr = pageRes.cookies.map((c) => '${c.name}=${c.value}').join('; ');
+        final html = await pageRes.transform(utf8.decoder).join().timeout(const Duration(seconds: 4));
+        final lowHtml = html.toLowerCase();
+        if (lowHtml.contains('just a moment') || lowHtml.contains('cf-challenge') || lowHtml.contains('cf-turnstile')) {
+          continue;
+        }
+
+        String dlPath = '/$bzId/download';
+        final hxMatch = RegExp('''hx-get=["']([^"']*download[^"']*)["']''', caseSensitive: false).firstMatch(html);
+        if (hxMatch != null && (hxMatch.group(1) ?? '').isNotEmpty) {
+          dlPath = hxMatch.group(1)!;
+        }
+        String dlUrl = dlPath.trim();
+        if (dlUrl.startsWith('//')) {
+          dlUrl = 'https:$dlUrl';
+        } else if (dlUrl.startsWith('/')) {
+          dlUrl = 'https://$host$dlUrl';
+        }
+
+        final dlReq = await client.getUrl(Uri.parse(dlUrl));
+        dlReq.followRedirects = false;
+        dlReq.headers.set('User-Agent', activeUa);
+        if (cookieStr.isNotEmpty) dlReq.headers.set('Cookie', cookieStr);
+        dlReq.headers.set('Referer', pageUrl);
+        dlReq.headers.set('HX-Request', 'true');
+        dlReq.headers.set('HX-Current-URL', pageUrl);
+        dlReq.headers.set('X-Requested-With', 'XMLHttpRequest');
+        final dlRes = await dlReq.close().timeout(const Duration(seconds: 6));
+        String body = '';
+        try {
+          body = await dlRes.transform(utf8.decoder).join().timeout(const Duration(seconds: 2));
+        } catch (_) {}
+
+        String? redirect = dlRes.headers.value('hx-redirect') ??
+            dlRes.headers.value('hx-location') ??
+            dlRes.headers.value('location');
+        if ((redirect == null || redirect.trim().isEmpty) && body.isNotEmpty) {
+          final hrefMatch = RegExp('''href=["']([^"']+)["']''', caseSensitive: false).firstMatch(body);
+          if (hrefMatch != null) redirect = hrefMatch.group(1);
+        }
+        final clean = _extractRedirectFromRaw(redirect, bzId, host);
+        if (clean != null) {
+          return StreamTarget(
+            clean,
+            {
+              'User-Agent': activeUa,
+              'Referer': pageUrl,
+              if (cookieStr.isNotEmpty) 'Cookie': cookieStr,
+            },
+            'BUZZ DIRECT',
+            sniSplit: sniSplit,
+          );
+        }
+      } catch (_) {
+      } finally {
+        client.close(force: true);
+      }
+    }
+    return null;
+  }
+
+  // Layer 2 (Windows): Built-in Windows System32 curl.exe (uses Windows Schannel TLS + DoH --resolve!)
   static Future<StreamTarget?> _tryWindowsCurlResolve(String bzId) async {
-    final pageUrl = 'https://buzzheavier.com/$bzId';
-    final dlUrl = '$pageUrl/download';
-    try {
-      final res = await Process.run(
-        'curl.exe',
-        [
+    for (final host in const ['bzzhr.co', 'buzzheavier.com']) {
+      final pageUrl = 'https://$host/$bzId';
+      final dlUrl = '$pageUrl/download';
+      try {
+        final dohIp = await DohResolver.resolveHost(host);
+        final args = <String>[
           '-s',
           '-S',
           '-i',
           '--max-time',
-          '8',
+          '7',
+          if (dohIp != null && dohIp.isNotEmpty) ...['--resolve', '$host:443:$dohIp'],
           '-H',
           'HX-Request: true',
           '-H',
@@ -3343,35 +3647,36 @@ class HybridEngine {
           '-A',
           _desktopUa,
           dlUrl,
-        ],
-      ).timeout(const Duration(seconds: 10));
-      final out = res.stdout?.toString() ?? '';
-      if (out.isEmpty) return null;
-      String? found;
-      final cookies = <String>[];
-      for (final line in out.split(RegExp(r'\r?\n'))) {
-        final low = line.toLowerCase();
-        if (low.startsWith('hx-redirect:') || low.startsWith('hx-location:') || low.startsWith('location:')) {
-          found = line.substring(line.indexOf(':') + 1).trim();
-        } else if (low.startsWith('set-cookie:')) {
-          final ck = line.substring(line.indexOf(':') + 1).split(';').first.trim();
-          if (ck.isNotEmpty) cookies.add(ck);
+        ];
+        final res = await Process.run('curl.exe', args).timeout(const Duration(seconds: 9));
+        final out = res.stdout?.toString() ?? '';
+        if (out.isEmpty) continue;
+        String? found;
+        final cookies = <String>[];
+        for (final line in out.split(RegExp(r'\r?\n'))) {
+          final low = line.toLowerCase();
+          if (low.startsWith('hx-redirect:') || low.startsWith('hx-location:') || low.startsWith('location:')) {
+            found = line.substring(line.indexOf(':') + 1).trim();
+          } else if (low.startsWith('set-cookie:')) {
+            final ck = line.substring(line.indexOf(':') + 1).split(';').first.trim();
+            if (ck.isNotEmpty) cookies.add(ck);
+          }
         }
-      }
-      final clean = _extractRedirectFromRaw(found, bzId);
-      if (clean == null) return null;
-      return StreamTarget(
-        clean,
-        {
-          'User-Agent': _desktopUa,
-          'Referer': pageUrl,
-          if (cookies.isNotEmpty) 'Cookie': cookies.join('; '),
-        },
-        'BUZZ DIRECT',
-      );
-    } catch (_) {
-      return null;
+        final clean = _extractRedirectFromRaw(found, bzId, host);
+        if (clean != null) {
+          return StreamTarget(
+            clean,
+            {
+              'User-Agent': _desktopUa,
+              'Referer': pageUrl,
+              if (cookies.isNotEmpty) 'Cookie': cookies.join('; '),
+            },
+            'BUZZ DIRECT',
+          );
+        }
+      } catch (_) {}
     }
+    return null;
   }
 
   static String? _findWindowsBrowserExe() {
@@ -3393,7 +3698,7 @@ class HybridEngine {
     return null;
   }
 
-  // Layer 3 (Windows): Queued Headless Edge/Brave/Chrome CDP with --remote-allow-origins=* (fixes Chrome/Edge 111+ 403!)
+  // Layer 3 (Windows): Queued Headless Edge/Brave/Chrome CDP with --remote-allow-origins=* & DoH host-resolver-rules!
   static Future<StreamTarget?> _tryWindowsHeadlessBrowser(String bzId) {
     final comp = Completer<StreamTarget?>();
     _winCdpQueue = _winCdpQueue.then((_) async {
@@ -3405,7 +3710,7 @@ class HybridEngine {
             fastUrl,
             {
               'User-Agent': resolver.cachedUa.isNotEmpty ? resolver.cachedUa : _desktopUa,
-              'Referer': 'https://buzzheavier.com/$bzId',
+              'Referer': 'https://bzzhr.co/$bzId',
               if (resolver.cachedCookie.isNotEmpty) 'Cookie': resolver.cachedCookie,
             },
             'BUZZ DIRECT',
@@ -3424,7 +3729,9 @@ class HybridEngine {
   static Future<StreamTarget?> _runWindowsHeadlessBrowserSingle(String bzId) async {
     final exe = _findWindowsBrowserExe();
     if (exe == null) return null;
-    final pageUrl = 'https://buzzheavier.com/$bzId';
+    const targetHost = 'bzzhr.co';
+    final pageUrl = 'https://$targetHost/$bzId';
+    final dohIp = await DohResolver.resolveHost(targetHost);
     Directory? tmpDir;
     Process? proc;
     WebSocket? ws;
@@ -3441,6 +3748,7 @@ class HybridEngine {
           '--disable-blink-features=AutomationControlled',
           '--user-agent=$_desktopUa',
           '--remote-allow-origins=*',
+          if (dohIp != null && dohIp.isNotEmpty) '--host-resolver-rules=MAP $targetHost $dohIp',
           '--remote-debugging-port=$port',
           '--user-data-dir=${tmpDir.path}',
           pageUrl,
@@ -3580,15 +3888,20 @@ class HybridEngine {
     }
   }
 
-  // Resolves Buzzheavier direct CDN URL using the user's own device IP
-  // Fast path: cached cf_clearance cookie (~400ms) -> Fallback: Android WebView OR Windows HTTP/curl/Headless Edge
+  // Resolves Buzzheavier direct CDN URL using the user's own device IP (100% OS-DNS-free!)
   static Future<StreamTarget?> resolveBuzzheavierDirect(String urlOrId) async {
     final bzId = isBuzzheavierUrl(urlOrId) ? extractBuzzId(urlOrId) : urlOrId.trim();
     if (bzId.isEmpty) return null;
 
-    final pageUrl = 'https://buzzheavier.com/$bzId';
+    final pageUrl = 'https://bzzhr.co/$bzId';
 
-    // 1. Fast path using cached Cloudflare clearance cookie
+    // 1. Android Phone & Android TV PRIMARY: Native Kotlin OkHttp Multi-DoH + SNI-Split (300ms, verified CDN URL!)
+    if (Platform.isAndroid) {
+      final nativeHit = await _tryAndroidNativeOkHttpResolve(bzId);
+      if (nativeHit != null) return nativeHit;
+    }
+
+    // 2. Fast path using cached Cloudflare clearance cookie + DoH
     final fastUrl = await _tryFastHttpWithCachedCookie(bzId);
     if (fastUrl != null && fastUrl.isNotEmpty) {
       final resolver = BuzzWebViewResolver.instance;
@@ -3603,19 +3916,23 @@ class HybridEngine {
       );
     }
 
-    // 2. Windows Laptop 3-layer path (Direct HTTP -> System32 curl.exe -> Headless Edge/Brave/Chrome CDP)
+    // 3. Windows Laptop 4-layer path (Dart DoH HTTP -> Dart DoH+SNI-Split -> curl.exe --resolve -> Headless Edge/Brave/Chrome CDP)
     if (Platform.isWindows) {
-      final directWin = await _tryWindowsDirectHttp(bzId);
+      final directWin = await _tryDirectDohBuzzHttp(bzId, sniSplit: false);
       if (directWin != null) return directWin;
+      final splitWin = await _tryDirectDohBuzzHttp(bzId, sniSplit: true);
+      if (splitWin != null) return splitWin;
       final curlWin = await _tryWindowsCurlResolve(bzId);
       if (curlWin != null) return curlWin;
       return await _tryWindowsHeadlessBrowser(bzId);
     }
 
-    // 3. Android Phone & Android TV path (Fast In-App DoH HTTP first -> Hidden Chromium WebView Cloudflare bypass)
+    // 4. Android / iOS backup if Native OkHttp hit Cloudflare JS challenge
     if (Platform.isAndroid || Platform.isIOS) {
-      final directDoh = await _tryWindowsDirectHttp(bzId);
+      final directDoh = await _tryDirectDohBuzzHttp(bzId, sniSplit: false);
       if (directDoh != null) return directDoh;
+      final splitDoh = await _tryDirectDohBuzzHttp(bzId, sniSplit: true);
+      if (splitDoh != null) return splitDoh;
       final wv = await BuzzWebViewResolver.instance.resolve(bzId);
       if (wv != null && wv.url.isNotEmpty) {
         return StreamTarget(
@@ -3638,30 +3955,54 @@ class HybridEngine {
     String token,
     List<String> relays,
   ) async {
-    // 1. Buzzheavier: In-App DoH (1.1.1.1) + Localhost Direct Bridge (full-speed BUZZ DIRECT on any DNS!)
-    //    -> Silent fallback to Worker /bz/ relay only if ISP does SNI/DPI blocking.
+    lastDiag = '';
+    // 1. Buzzheavier:
+    //    - Android Phone/TV: Native OkHttp Multi-DoH + SNI-Split inside Media3 -> PURE HTTPS URL directly (100% Hardware HDR/DV, 0 local proxy!)
+    //    - Windows Laptop: Dart Multi-DoH + SNI-Split -> LocalDohStreamBridge (full-speed BUZZ DIRECT on any automatic DNS!)
+    //    - Universal Safety Net: Worker /bz/ Relay (STILL inside Native Media3 on Android!) -> GoFile Backup!
     if (isBuzzheavierUrl(directUrl)) {
       final buzz = await resolveBuzzheavierDirect(directUrl);
       if (buzz != null && buzz.url.isNotEmpty) {
-        final okDirect = await DohResolver.probeWithDoh(
+        if (Platform.isAndroid) {
+          // Native Media3 ALREADY uses OkHttpDataSource + CineDohDns + SniSplitSocketFactory!
+          // Pass pure HTTPS URL straight to Media3 for 100% Hardware HDR10 / HDR10+ / Dolby Vision!
+          return buzz;
+        }
+        // Windows / non-Android: verify final CDN via DoH (plain -> SNI-split) and wrap in LocalDohStreamBridge
+        final dohCheck = await DohResolver.resolveFinalAndProbeWithDoh(
           buzz.url,
           buzz.headers,
-          timeout: const Duration(milliseconds: 3800),
+          preferSniSplit: buzz.sniSplit,
+          timeout: const Duration(milliseconds: 5200),
         );
-        if (okDirect) {
-          return await LocalDohStreamBridge.instance.wrapTarget(buzz);
+        final finalTarget = StreamTarget(
+          dohCheck.finalUrl.isNotEmpty ? dohCheck.finalUrl : buzz.url,
+          buzz.headers,
+          'BUZZ DIRECT',
+          sniSplit: dohCheck.usedSniSplit || buzz.sniSplit,
+        );
+        if (dohCheck.reachable) {
+          return await LocalDohStreamBridge.instance.wrapTarget(finalTarget);
         }
+        lastDiag = 'CDN_BLK';
+      } else {
+        lastDiag = 'NO_RES';
       }
+
+      // Silent Fallback: Cloudflare Worker /bz/ Relay (multi-mirror bzzhr.co + buzzheavier.com)
       final bzId = extractBuzzId(directUrl);
       if (bzId.isNotEmpty) {
         final relayUrl = '$WORKER_URL/bz/${Uri.encodeComponent(bzId)}';
         final relayUa = Platform.isWindows ? _desktopUa : _ua;
-        if (await _probe(relayUrl, {'User-Agent': relayUa}, const Duration(seconds: 6))) {
+        if (await _probe(relayUrl, {'User-Agent': relayUa}, const Duration(seconds: 7))) {
+          lastDiag = '';
           return StreamTarget(relayUrl, {'User-Agent': relayUa}, 'BUZZ RELAY');
         }
+        lastDiag = '${lastDiag.isEmpty ? "FAIL" : lastDiag}+RLY';
       }
+
       if (buzz != null && buzz.url.isNotEmpty) {
-        return await LocalDohStreamBridge.instance.wrapTarget(buzz);
+        return Platform.isAndroid ? buzz : await LocalDohStreamBridge.instance.wrapTarget(buzz);
       }
       return StreamTarget('', {'User-Agent': _ua}, 'BUZZ FAIL');
     }
@@ -3703,7 +4044,7 @@ class HybridEngine {
       try {
         await res.stream.drain<void>().timeout(const Duration(milliseconds: 1200));
       } catch (_) {}
-      return res.statusCode == 200 || res.statusCode == 206;
+      return res.statusCode == 200 || res.statusCode == 206 || res.statusCode == 416;
     } catch (_) {
       return false;
     } finally {
@@ -3748,7 +4089,7 @@ class BuzzKeepAliveEngine {
       final target = await HybridEngine.resolveBuzzheavierDirect(fileId);
       if (target == null || target.url.isEmpty) return;
 
-      client = DohResolver.createHttpClient(timeout: const Duration(seconds: 12));
+      client = DohResolver.createHttpClient(timeout: const Duration(seconds: 12), sniSplit: target.sniSplit);
       final req = await client.getUrl(Uri.parse(target.url));
       target.headers.forEach((k, v) => req.headers.set(k, v));
       req.headers.set('Range', 'bytes=0-${_targetBytes - 1}');
@@ -6988,6 +7329,7 @@ class _DetailScreenState extends State<DetailScreen> {
                 cacheKey: primaryVar.directUrl,
                 fileSize: primaryVar.sizeBytes,
                 headBytes: 6 * 1024 * 1024,
+                sniSplit: target.sniSplit,
               ));
             }
           }
@@ -8465,7 +8807,9 @@ class _CinePlayerScreenState extends State<CinePlayerScreen> with WidgetsBinding
         if (mounted) {
           setState(() {
             _buffering = false;
-            _routeBadge = 'UNAVAILABLE';
+            _routeBadge = HybridEngine.lastDiag.isNotEmpty
+                ? 'UNAVAILABLE (${HybridEngine.lastDiag})'
+                : 'UNAVAILABLE';
           });
         }
       }
@@ -8778,6 +9122,7 @@ class _CinePlayerScreenState extends State<CinePlayerScreen> with WidgetsBinding
                     cacheKey: nextVar.directUrl,
                     fileSize: nextVar.sizeBytes,
                     headBytes: 4 * 1024 * 1024,
+                    sniSplit: t.sniSplit,
                   );
                 }
               }());
@@ -8855,9 +9200,48 @@ class _CinePlayerScreenState extends State<CinePlayerScreen> with WidgetsBinding
       case 'onError':
         final args = toMapSafe(call.arguments);
         final isNetwork = args['isNetwork'] == true;
+        // STAY IN NATIVE MEDIA3 (preserves 100% Hardware HDR10 / HDR10+ / Dolby Vision)!
+        // If direct Buzzheavier stream fails even after Media3's built-in DoH + SNI-Split retry,
+        // try HTTPS Worker /bz/ relay STILL inside Native Media3 before failing over to GoFile!
+        if (isNetwork && _nativeChannel != null && !_lastOpenedUrl.contains('/bz/')) {
+          final curUrl = _currentVariant?.directUrl ?? '';
+          if (HybridEngine.isBuzzheavierUrl(curUrl)) {
+            final bzId = HybridEngine.extractBuzzId(curUrl);
+            if (bzId.isNotEmpty) {
+              final relayUrl = '$WORKER_URL/bz/${Uri.encodeComponent(bzId)}';
+              final relayHeaders = <String, String>{'User-Agent': HybridEngine._ua};
+              final startMs = (_pendingSeek != null && !_seekApplied)
+                  ? _pendingSeek!.inMilliseconds
+                  : (_pos.inSeconds > 2 ? _pos.inMilliseconds : _lastGoodPosSec * 1000);
+              _lastOpenedUrl = relayUrl;
+              _lastOpenedHeaders = relayHeaders;
+              if (mounted) {
+                setState(() {
+                  _buffering = true;
+                  _routeBadge = '${_currentVariant?.qualityLabel ?? "HD"} • BUZZ RELAY';
+                });
+              }
+              unawaited(_nativeChannel!.invokeMethod<void>('open', {
+                'url': relayUrl,
+                'cacheKey': curUrl,
+                'headers': relayHeaders,
+                'startMs': startMs,
+                'rate': _isHold2x ? 2.0 : _rate,
+                'volume': (_volume * 100.0 * _audioBoost).clamp(0.0, 200.0).round(),
+                'fit': _fitKey,
+                'subSize': _subFontSize,
+                'subColor': _currentSubColorHex,
+                'sniSplit': false,
+              }).catchError((_) {}));
+              _armStallWatchdog();
+              return null;
+            }
+          }
+        }
         if (isNetwork && widget.offlineFilePath == null && !_isFailingOver && !_noMoreMirrors) {
           unawaited(_triggerSilentFailover());
-        } else {
+        } else if (!isNetwork) {
+          // Only fall back to media_kit on true decoder/codec errors, NEVER on network errors
           unawaited(_fallbackToMediaKit());
         }
         return null;
@@ -9087,6 +9471,28 @@ class _CinePlayerScreenState extends State<CinePlayerScreen> with WidgetsBinding
           low.contains('io') ||
           (!_playing && _buffering);
       if (isStreamFatal) {
+        final curUrl = _currentVariant?.directUrl ?? '';
+        if (_lastOpenedUrl.startsWith('http://127.0.0.1:') && HybridEngine.isBuzzheavierUrl(curUrl)) {
+          final bzId = HybridEngine.extractBuzzId(curUrl);
+          if (bzId.isNotEmpty) {
+            final relayUrl = '$WORKER_URL/bz/${Uri.encodeComponent(bzId)}';
+            final relayHeaders = {'User-Agent': Platform.isWindows ? HybridEngine._desktopUa : HybridEngine._ua};
+            final resumeSec = (_pendingSeek != null && !_seekApplied)
+                ? _pendingSeek!.inSeconds
+                : (_pos.inSeconds > 2 ? _pos.inSeconds : _lastGoodPosSec);
+            _lastOpenedUrl = relayUrl;
+            _lastOpenedHeaders = relayHeaders;
+            if (mounted) {
+              setState(() => _routeBadge = '${_currentVariant?.qualityLabel ?? "HD"} • BUZZ RELAY');
+            }
+            unawaited(_openDirectUrlInMediaKit(
+              relayUrl,
+              relayHeaders,
+              resumeAt: resumeSec > 2 ? Duration(seconds: resumeSec) : null,
+            ));
+            return;
+          }
+        }
         _triggerSilentFailover();
       }
     });
@@ -9587,6 +9993,7 @@ class _CinePlayerScreenState extends State<CinePlayerScreen> with WidgetsBinding
           'fit': _fitKey,
           'subSize': _subFontSize,
           'subColor': _currentSubColorHex,
+          'sniSplit': target.sniSplit,
         });
         _armStallWatchdog();
       } catch (_) {

@@ -22,7 +22,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 
 // ================= CONFIG =================
 const String WORKER_URL = 'https://cinevault-v10.bentenallseries.workers.dev';
-const String APP_VERSION = '11.0.0';
+const String APP_VERSION = '11.0.1';
 // ==========================================
 
 class DeviceEnv {
@@ -2523,26 +2523,34 @@ class _SniSplitTunnel {
         } catch (_) {}
 
         bool firstPacket = true;
-        final upSub = local.listen(
-          (Uint8List data) async {
+        late final StreamSubscription<Uint8List> upSub;
+        upSub = local.listen(
+          (Uint8List data) {
             if (firstPacket && data.length > 20 && data[0] == 0x16) {
               firstPacket = false;
-              try {
-                remote.add(data.sublist(0, 2));
-                await remote.flush();
-                await Future<void>.delayed(const Duration(milliseconds: 3));
-                final cut2 = min(20, data.length);
-                remote.add(data.sublist(2, cut2));
-                await remote.flush();
-                await Future<void>.delayed(const Duration(milliseconds: 3));
-                if (cut2 < data.length) {
-                  remote.add(data.sublist(cut2));
+              upSub.pause();
+              unawaited(() async {
+                try {
+                  remote.add(data.sublist(0, 2));
                   await remote.flush();
+                  await Future<void>.delayed(const Duration(milliseconds: 3));
+                  final cut2 = min(20, data.length);
+                  remote.add(data.sublist(2, cut2));
+                  await remote.flush();
+                  await Future<void>.delayed(const Duration(milliseconds: 3));
+                  if (cut2 < data.length) {
+                    remote.add(data.sublist(cut2));
+                    await remote.flush();
+                  }
+                } catch (_) {
+                  remote.destroy();
+                  local.destroy();
+                } finally {
+                  try {
+                    upSub.resume();
+                  } catch (_) {}
                 }
-              } catch (_) {
-                remote.destroy();
-                local.destroy();
-              }
+              }());
             } else {
               firstPacket = false;
               try {
@@ -2925,7 +2933,6 @@ class LocalDohStreamBridge {
 
       for (final h in const [
         'content-type',
-        'content-length',
         'content-range',
         'accept-ranges',
         'etag',
@@ -2939,17 +2946,25 @@ class LocalDohStreamBridge {
         req.response.headers.set('accept-ranges', 'bytes');
       }
 
-      headersSent = true;
+      final clStr = upstreamRes.headers.value(HttpHeaders.contentLengthHeader);
+      final cl = int.tryParse(clStr ?? '') ?? upstreamRes.contentLength;
       if (method == 'HEAD') {
+        req.response.headers.chunkedTransferEncoding = false;
+        if (cl >= 0) {
+          req.response.headers.set(HttpHeaders.contentLengthHeader, '$cl');
+        }
+        headersSent = true;
         try {
           await upstreamRes.drain<void>();
         } catch (_) {}
         await req.response.close();
       } else {
-        await for (final chunk in upstreamRes) {
-          req.response.add(chunk);
-          await req.response.flush();
+        if (cl >= 0) {
+          req.response.contentLength = cl;
+          req.response.headers.chunkedTransferEncoding = false;
         }
+        headersSent = true;
+        await req.response.addStream(upstreamRes);
         await req.response.close();
       }
     } catch (_) {
@@ -3982,6 +3997,10 @@ class HybridEngine {
           sniSplit: dohCheck.usedSniSplit || buzz.sniSplit,
         );
         if (dohCheck.reachable) {
+          if (!finalTarget.sniSplit &&
+              await _probe(finalTarget.url, finalTarget.headers, const Duration(milliseconds: 2200))) {
+            return finalTarget;
+          }
           return await LocalDohStreamBridge.instance.wrapTarget(finalTarget);
         }
         lastDiag = 'CDN_BLK';
@@ -8754,6 +8773,7 @@ class _CinePlayerScreenState extends State<CinePlayerScreen> with WidgetsBinding
           _isMpvSeeking ||
           _openingMedia) return;
       if (_buffering) {
+        if (HybridEngine.lastDiag.isEmpty) HybridEngine.lastDiag = 'STALL';
         _triggerSilentFailover();
       }
     });
@@ -9200,6 +9220,10 @@ class _CinePlayerScreenState extends State<CinePlayerScreen> with WidgetsBinding
       case 'onError':
         final args = toMapSafe(call.arguments);
         final isNetwork = args['isNetwork'] == true;
+        final errCode = toIntSafe(args['code'], 0);
+        if (HybridEngine.lastDiag.isEmpty && errCode > 0) {
+          HybridEngine.lastDiag = 'M3_$errCode';
+        }
         // STAY IN NATIVE MEDIA3 (preserves 100% Hardware HDR10 / HDR10+ / Dolby Vision)!
         // If direct Buzzheavier stream fails even after Media3's built-in DoH + SNI-Split retry,
         // try HTTPS Worker /bz/ relay STILL inside Native Media3 before failing over to GoFile!
@@ -9492,6 +9516,9 @@ class _CinePlayerScreenState extends State<CinePlayerScreen> with WidgetsBinding
             ));
             return;
           }
+        }
+        if (HybridEngine.lastDiag.isEmpty) {
+          HybridEngine.lastDiag = _lastOpenedUrl.contains('/bz/') ? 'MPV_RLY' : 'MPV_ERR';
         }
         _triggerSilentFailover();
       }

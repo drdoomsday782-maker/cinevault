@@ -1,4 +1,4 @@
-// CineVault v11.0.0 — Android Phone + Android TV + Windows Laptop (Native Media3 OkHttp DoH + SNI-Split HDR/DV + 350MB Preload + 144Hz + Cloud Sync)
+// CineVault v11.1.0 — Android Phone + TV (Native Media3 OkHttp DoH+SNI HDR/DV) + Windows (Parallel DoH + Schannel curl.exe + Local Bridge)
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -22,7 +22,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 
 // ================= CONFIG =================
 const String WORKER_URL = 'https://cinevault-v10.bentenallseries.workers.dev';
-const String APP_VERSION = '11.0.1';
+const String APP_VERSION = '11.1.0';
 // ==========================================
 
 class DeviceEnv {
@@ -2694,28 +2694,47 @@ class DohResolver {
     return null;
   }
 
+  static Future<String?> _raceDohList(List<String> urls, {int wantType = 1}) async {
+    if (urls.isEmpty) return null;
+    final comp = Completer<String?>();
+    int remaining = urls.length;
+    for (final ep in urls) {
+      _querySingleDoh(ep, wantType: wantType).then((ip) {
+        if (!comp.isCompleted && ip != null && ip.isNotEmpty) {
+          comp.complete(ip);
+          return;
+        }
+        remaining--;
+        if (remaining <= 0 && !comp.isCompleted) {
+          comp.complete(null);
+        }
+      }).catchError((_) {
+        remaining--;
+        if (remaining <= 0 && !comp.isCompleted) {
+          comp.complete(null);
+        }
+      });
+    }
+    return comp.future.timeout(const Duration(seconds: 4), onTimeout: () => null);
+  }
+
   static Future<String?> _queryDohEndpoints(String host) async {
     final qHost = Uri.encodeComponent(host);
-    // Wave 1: Race Cloudflare 1.1.1.1 + Google 8.8.8.8 (IP literals -> bypasses ISP DNS completely!)
-    final wave1 = await Future.wait<String?>([
-      _querySingleDoh('https://1.1.1.1/dns-query?name=$qHost&type=A'),
-      _querySingleDoh('https://8.8.8.8/resolve?name=$qHost&type=A'),
-    ]);
-    for (final ip in wave1) {
-      if (ip != null && ip.isNotEmpty) return ip;
-    }
-
-    // Wave 2: Secondary DoH + Unblockable Cloudflare Worker /doh fallback
-    final fallbacks = <String>[
-      'https://1.0.0.1/dns-query?name=$qHost&type=A',
-      'https://dns.google/resolve?name=$qHost&type=A',
+    // Wave 1: First-non-null-wins parallel race (1.1.1.1 + 8.8.8.8 + cloudflare-dns + Worker /doh -> ~150ms!)
+    final hit1 = await _raceDohList([
+      'https://1.1.1.1/dns-query?name=$qHost&type=A',
+      'https://8.8.8.8/resolve?name=$qHost&type=A',
       'https://cloudflare-dns.com/dns-query?name=$qHost&type=A',
       '$WORKER_URL/doh?name=$qHost&type=A',
-    ];
-    for (final ep in fallbacks) {
-      final ip = await _querySingleDoh(ep);
-      if (ip != null && ip.isNotEmpty) return ip;
-    }
+    ]);
+    if (hit1 != null && hit1.isNotEmpty) return hit1;
+
+    // Wave 2: Secondary IPv4 DoH race
+    final hit2 = await _raceDohList([
+      'https://1.0.0.1/dns-query?name=$qHost&type=A',
+      'https://dns.google/resolve?name=$qHost&type=A',
+    ]);
+    if (hit2 != null && hit2.isNotEmpty) return hit2;
 
     // Wave 3: IPv6 AAAA fallback via Worker /doh (for IPv6-only networks)
     final ip6 = await _querySingleDoh('$WORKER_URL/doh?name=$qHost&type=AAAA', wantType: 28);
@@ -2815,8 +2834,9 @@ class _BridgeEntry {
   final String url;
   final Map<String, String> headers;
   final bool sniSplit;
+  final bool useCurl;
   final int createdMs;
-  _BridgeEntry(this.url, this.headers, this.sniSplit, this.createdMs);
+  _BridgeEntry(this.url, this.headers, this.sniSplit, this.useCurl, this.createdMs);
 }
 
 class LocalDohStreamBridge {
@@ -2854,6 +2874,7 @@ class LocalDohStreamBridge {
         target.url,
         Map<String, String>.from(target.headers),
         target.sniSplit,
+        target.useCurl,
         DateTime.now().millisecondsSinceEpoch,
       );
       return StreamTarget(
@@ -2861,9 +2882,135 @@ class LocalDohStreamBridge {
         const <String, String>{},
         target.modeLabel,
         sniSplit: target.sniSplit,
+        useCurl: target.useCurl,
       );
     } catch (_) {
       return target;
+    }
+  }
+
+  Future<void> _handleWithWindowsCurl(HttpRequest req, _BridgeEntry entry) async {
+    Process? proc;
+    File? hdrFile;
+    bool headersSent = false;
+    try {
+      final parsed = Uri.parse(entry.url);
+      final host = parsed.host;
+      final port = parsed.hasPort ? parsed.port : (parsed.scheme == 'https' ? 443 : 80);
+      final dohIp = await DohResolver.resolveHost(host);
+      final method = req.method == 'HEAD' ? 'HEAD' : 'GET';
+      final range = req.headers.value(HttpHeaders.rangeHeader);
+
+      hdrFile = File('${Directory.systemTemp.path}${Platform.pathSeparator}cv_ch_${++_seq}_${DateTime.now().microsecondsSinceEpoch}.hdr');
+      final args = <String>[
+        '-s',
+        '-S',
+        '-L',
+        '--connect-timeout',
+        '12',
+        '--dump-header',
+        hdrFile.path,
+        if (dohIp != null && dohIp.isNotEmpty) ...['--resolve', '$host:$port:$dohIp'],
+        if (method == 'HEAD') '-I',
+        if (range != null && range.isNotEmpty) ...['-H', 'Range: $range'],
+        '-H',
+        'Accept-Encoding: identity',
+      ];
+      entry.headers.forEach((k, v) {
+        if (k.toLowerCase() == 'user-agent') {
+          args.addAll(['-A', v]);
+        } else {
+          args.addAll(['-H', '$k: $v']);
+        }
+      });
+      args.add(entry.url);
+
+      proc = await Process.start('curl.exe', args);
+      // Drain stderr silently so process never stalls on stderr buffer
+      unawaited(proc.stderr.drain<void>().catchError((_) {}));
+
+      // Wait briefly for curl to write response headers to hdrFile (poll up to 12s)
+      String rawHdrs = '';
+      for (int i = 0; i < 240; i++) {
+        if (await hdrFile.exists()) {
+          final txt = await hdrFile.readAsString();
+          if (txt.contains('\r\n\r\n') || txt.contains('\n\n')) {
+            rawHdrs = txt;
+            // If final status is not a redirect (3xx), headers are ready!
+            final blocks = txt.trim().split(RegExp(r'\r?\n\r?\n'));
+            final lastBlock = blocks.isNotEmpty ? blocks.last : '';
+            final statusMatch = RegExp(r'^HTTP/\S+\s+(\d{3})').firstMatch(lastBlock.trim());
+            final stCode = int.tryParse(statusMatch?.group(1) ?? '') ?? 0;
+            if (stCode > 0 && (stCode < 300 || stCode >= 400)) {
+              break;
+            }
+          }
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+
+      if (rawHdrs.isEmpty) {
+        req.response.statusCode = HttpStatus.badGateway;
+        await req.response.close();
+        return;
+      }
+
+      final blocks = rawHdrs.trim().split(RegExp(r'\r?\n\r?\n'));
+      final lastBlock = blocks.last;
+      final hdrLines = lastBlock.split(RegExp(r'\r?\n'));
+      int statusCode = 200;
+      if (hdrLines.isNotEmpty) {
+        final m = RegExp(r'^HTTP/\S+\s+(\d{3})').firstMatch(hdrLines.first.trim());
+        if (m != null) statusCode = int.tryParse(m.group(1) ?? '200') ?? 200;
+      }
+
+      req.response.statusCode = statusCode;
+      req.response.bufferOutput = false;
+      int cl = -1;
+      for (int i = 1; i < hdrLines.length; i++) {
+        final idx = hdrLines[i].indexOf(':');
+        if (idx <= 0) continue;
+        final k = hdrLines[i].substring(0, idx).trim().toLowerCase();
+        final v = hdrLines[i].substring(idx + 1).trim();
+        if (k == 'content-length') {
+          cl = int.tryParse(v) ?? -1;
+        } else if (k == 'content-type' || k == 'content-range' || k == 'accept-ranges' || k == 'etag') {
+          if (v.isNotEmpty) req.response.headers.set(k, v);
+        }
+      }
+      if (req.response.headers.value('accept-ranges') == null) {
+        req.response.headers.set('accept-ranges', 'bytes');
+      }
+
+      if (method == 'HEAD') {
+        req.response.headers.chunkedTransferEncoding = false;
+        if (cl >= 0) req.response.headers.set(HttpHeaders.contentLengthHeader, '$cl');
+        headersSent = true;
+        unawaited(proc.stdout.drain<void>().catchError((_) {}));
+        await req.response.close();
+      } else {
+        if (cl >= 0) {
+          req.response.contentLength = cl;
+          req.response.headers.chunkedTransferEncoding = false;
+        }
+        headersSent = true;
+        await req.response.addStream(proc.stdout);
+        await req.response.close();
+      }
+    } catch (_) {
+      try {
+        if (!headersSent) req.response.statusCode = HttpStatus.badGateway;
+        await req.response.close();
+      } catch (_) {}
+    } finally {
+      try {
+        proc?.kill();
+      } catch (_) {}
+      try {
+        if (hdrFile != null && await hdrFile.exists()) {
+          await hdrFile.delete();
+        }
+      } catch (_) {}
     }
   }
 
@@ -2879,6 +3026,11 @@ class LocalDohStreamBridge {
     if (entry == null) {
       req.response.statusCode = HttpStatus.notFound;
       await req.response.close();
+      return;
+    }
+
+    if (entry.useCurl && Platform.isWindows) {
+      await _handleWithWindowsCurl(req, entry);
       return;
     }
 
@@ -2987,7 +3139,14 @@ class StreamTarget {
   final Map<String, String> headers;
   final String modeLabel;
   final bool sniSplit;
-  StreamTarget(this.url, this.headers, this.modeLabel, {this.sniSplit = false});
+  final bool useCurl;
+  StreamTarget(
+    this.url,
+    this.headers,
+    this.modeLabel, {
+    this.sniSplit = false,
+    this.useCurl = false,
+  });
 }
 
 // ================= HIDDEN ANDROID WEBVIEW CLOUDFLARE BYPASS =================
@@ -3531,11 +3690,11 @@ class HybridEngine {
         try {
           final fastReq = await client.getUrl(Uri.parse(directDlUrl));
           fastReq.followRedirects = false;
-          fastReq.headers.set('User-Agent', activeUa);
-          fastReq.headers.set('Accept', '*/*');
-          fastReq.headers.set('Referer', pageUrl);
-          fastReq.headers.set('HX-Request', 'true');
-          fastReq.headers.set('HX-Current-URL', pageUrl);
+          fastReq.headers.set('User-Agent', activeUa, preserveHeaderCase: true);
+          fastReq.headers.set('Accept', '*/*', preserveHeaderCase: true);
+          fastReq.headers.set('Referer', pageUrl, preserveHeaderCase: true);
+          fastReq.headers.set('HX-Request', 'true', preserveHeaderCase: true);
+          fastReq.headers.set('HX-Current-URL', pageUrl, preserveHeaderCase: true);
           final fastRes = await fastReq.close().timeout(const Duration(seconds: 5));
           final fastCookie = fastRes.cookies.map((c) => '${c.name}=${c.value}').join('; ');
           String fastBody = '';
@@ -3599,10 +3758,10 @@ class HybridEngine {
         dlReq.followRedirects = false;
         dlReq.headers.set('User-Agent', activeUa);
         if (cookieStr.isNotEmpty) dlReq.headers.set('Cookie', cookieStr);
-        dlReq.headers.set('Referer', pageUrl);
-        dlReq.headers.set('HX-Request', 'true');
-        dlReq.headers.set('HX-Current-URL', pageUrl);
-        dlReq.headers.set('X-Requested-With', 'XMLHttpRequest');
+        dlReq.headers.set('Referer', pageUrl, preserveHeaderCase: true);
+        dlReq.headers.set('HX-Request', 'true', preserveHeaderCase: true);
+        dlReq.headers.set('HX-Current-URL', pageUrl, preserveHeaderCase: true);
+        dlReq.headers.set('X-Requested-With', 'XMLHttpRequest', preserveHeaderCase: true);
         final dlRes = await dlReq.close().timeout(const Duration(seconds: 6));
         String body = '';
         try {
@@ -3637,35 +3796,41 @@ class HybridEngine {
     return null;
   }
 
-  // Layer 2 (Windows): Built-in Windows System32 curl.exe (uses Windows Schannel TLS + DoH --resolve!)
+  // Layer 1/2 (Windows): Built-in Windows System32 curl.exe (Microsoft Schannel TLS + HTTP/2 + DoH --resolve!)
   static Future<StreamTarget?> _tryWindowsCurlResolve(String bzId) async {
-    for (final host in const ['bzzhr.co', 'buzzheavier.com']) {
+    for (final host in _buzzMirrors) {
       final pageUrl = 'https://$host/$bzId';
       final dlUrl = '$pageUrl/download';
       try {
         final dohIp = await DohResolver.resolveHost(host);
-        final args = <String>[
-          '-s',
-          '-S',
-          '-i',
-          '--max-time',
-          '7',
-          if (dohIp != null && dohIp.isNotEmpty) ...['--resolve', '$host:443:$dohIp'],
-          '-H',
-          'HX-Request: true',
-          '-H',
-          'HX-Current-URL: $pageUrl',
-          '-H',
-          'Referer: $pageUrl',
-          '-H',
-          'Accept: */*',
-          '-A',
-          _desktopUa,
-          dlUrl,
-        ];
-        final res = await Process.run('curl.exe', args).timeout(const Duration(seconds: 9));
+        final resolveArgs = (dohIp != null && dohIp.isNotEmpty)
+            ? <String>['--resolve', '$host:443:$dohIp']
+            : const <String>[];
+
+        // Shot A: Direct HTMX /download via Windows Schannel curl.exe
+        final res = await Process.run(
+          'curl.exe',
+          [
+            '-s',
+            '-S',
+            '-i',
+            '--max-time',
+            '7',
+            ...resolveArgs,
+            '-H',
+            'HX-Request: true',
+            '-H',
+            'HX-Current-URL: $pageUrl',
+            '-H',
+            'Referer: $pageUrl',
+            '-H',
+            'Accept: */*',
+            '-A',
+            _desktopUa,
+            dlUrl,
+          ],
+        ).timeout(const Duration(seconds: 9));
         final out = res.stdout?.toString() ?? '';
-        if (out.isEmpty) continue;
         String? found;
         final cookies = <String>[];
         for (final line in out.split(RegExp(r'\r?\n'))) {
@@ -3677,7 +3842,11 @@ class HybridEngine {
             if (ck.isNotEmpty) cookies.add(ck);
           }
         }
-        final clean = _extractRedirectFromRaw(found, bzId, host);
+        if ((found == null || found.trim().isEmpty) && out.isNotEmpty) {
+          final m = RegExp('''href=["']([^"']+)["']''', caseSensitive: false).firstMatch(out);
+          if (m != null) found = m.group(1);
+        }
+        var clean = _extractRedirectFromRaw(found, bzId, host);
         if (clean != null) {
           return StreamTarget(
             clean,
@@ -3689,8 +3858,144 @@ class HybridEngine {
             'BUZZ DIRECT',
           );
         }
+
+        // Shot B: Fetch page HTML + cookies via curl.exe, extract hx-get, then request /download
+        final pageRes = await Process.run(
+          'curl.exe',
+          [
+            '-s',
+            '-S',
+            '-i',
+            '--max-time',
+            '7',
+            ...resolveArgs,
+            '-H',
+            'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            '-H',
+            'Accept-Language: en-US,en;q=0.9',
+            '-A',
+            _desktopUa,
+            pageUrl,
+          ],
+        ).timeout(const Duration(seconds: 9));
+        final pageOut = pageRes.stdout?.toString() ?? '';
+        final lowPage = pageOut.toLowerCase();
+        if (pageOut.isEmpty ||
+            lowPage.contains('just a moment') ||
+            lowPage.contains('cf-challenge') ||
+            lowPage.contains('cf-turnstile')) {
+          continue;
+        }
+        final pageCookies = <String>[];
+        for (final line in pageOut.split(RegExp(r'\r?\n'))) {
+          if (line.trim().isEmpty) break;
+          if (line.toLowerCase().startsWith('set-cookie:')) {
+            final ck = line.substring(line.indexOf(':') + 1).split(';').first.trim();
+            if (ck.isNotEmpty) pageCookies.add(ck);
+          }
+        }
+        String nextDl = dlUrl;
+        final hxMatch = RegExp('''hx-get=["']([^"']*download[^"']*)["']''', caseSensitive: false).firstMatch(pageOut);
+        if (hxMatch != null && (hxMatch.group(1) ?? '').isNotEmpty) {
+          final p = hxMatch.group(1)!.trim();
+          nextDl = p.startsWith('//')
+              ? 'https:$p'
+              : (p.startsWith('/') ? 'https://$host$p' : p);
+        }
+        final ckHeader = pageCookies.join('; ');
+        final dlRes = await Process.run(
+          'curl.exe',
+          [
+            '-s',
+            '-S',
+            '-i',
+            '--max-time',
+            '7',
+            ...resolveArgs,
+            '-H',
+            'HX-Request: true',
+            '-H',
+            'HX-Current-URL: $pageUrl',
+            '-H',
+            'Referer: $pageUrl',
+            '-H',
+            'X-Requested-With: XMLHttpRequest',
+            if (ckHeader.isNotEmpty) ...['-H', 'Cookie: $ckHeader'],
+            '-A',
+            _desktopUa,
+            nextDl,
+          ],
+        ).timeout(const Duration(seconds: 9));
+        final dlOut = dlRes.stdout?.toString() ?? '';
+        String? foundB;
+        for (final line in dlOut.split(RegExp(r'\r?\n'))) {
+          final low = line.toLowerCase();
+          if (low.startsWith('hx-redirect:') || low.startsWith('hx-location:') || low.startsWith('location:')) {
+            foundB = line.substring(line.indexOf(':') + 1).trim();
+          }
+        }
+        if ((foundB == null || foundB.trim().isEmpty) && dlOut.isNotEmpty) {
+          final m = RegExp('''href=["']([^"']+)["']''', caseSensitive: false).firstMatch(dlOut);
+          if (m != null) foundB = m.group(1);
+        }
+        clean = _extractRedirectFromRaw(foundB, bzId, host);
+        if (clean != null) {
+          return StreamTarget(
+            clean,
+            {
+              'User-Agent': _desktopUa,
+              'Referer': pageUrl,
+              if (ckHeader.isNotEmpty) 'Cookie': ckHeader,
+            },
+            'BUZZ DIRECT',
+          );
+        }
       } catch (_) {}
     }
+    return null;
+  }
+
+  // Windows curl.exe Schannel CDN probe (follows redirects with DoH --resolve and returns effective final URL!)
+  static Future<String?> _probeCdnWithWindowsCurl(String url, Map<String, String> headers) async {
+    if (!Platform.isWindows || url.isEmpty) return null;
+    try {
+      final parsed = Uri.parse(url);
+      final host = parsed.host;
+      final port = parsed.hasPort ? parsed.port : (parsed.scheme == 'https' ? 443 : 80);
+      final dohIp = await DohResolver.resolveHost(host);
+      final args = <String>[
+        '-s',
+        '-S',
+        '-L',
+        '-o',
+        'NUL',
+        '--max-time',
+        '8',
+        if (dohIp != null && dohIp.isNotEmpty) ...['--resolve', '$host:$port:$dohIp'],
+        '-r',
+        '0-1023',
+        '-w',
+        '%{http_code}|%{url_effective}',
+      ];
+      headers.forEach((k, v) {
+        if (k.toLowerCase() == 'user-agent') {
+          args.addAll(['-A', v]);
+        } else {
+          args.addAll(['-H', '$k: $v']);
+        }
+      });
+      args.add(url);
+      final res = await Process.run('curl.exe', args).timeout(const Duration(seconds: 10));
+      final out = (res.stdout?.toString() ?? '').trim();
+      final parts = out.split('|');
+      if (parts.length >= 2) {
+        final code = int.tryParse(parts[0].trim()) ?? 0;
+        final eff = parts.sublist(1).join('|').trim();
+        if ((code == 200 || code == 206 || code == 416) && eff.startsWith('http')) {
+          return eff;
+        }
+      }
+    } catch (_) {}
     return null;
   }
 
@@ -3931,14 +4236,14 @@ class HybridEngine {
       );
     }
 
-    // 3. Windows Laptop 4-layer path (Dart DoH HTTP -> Dart DoH+SNI-Split -> curl.exe --resolve -> Headless Edge/Brave/Chrome CDP)
+    // 3. Windows Laptop 4-layer path (Schannel curl.exe + DoH FIRST -> Dart DoH -> Dart DoH+SNI-Split -> Headless Edge/Brave/Chrome CDP)
     if (Platform.isWindows) {
+      final curlWin = await _tryWindowsCurlResolve(bzId);
+      if (curlWin != null) return curlWin;
       final directWin = await _tryDirectDohBuzzHttp(bzId, sniSplit: false);
       if (directWin != null) return directWin;
       final splitWin = await _tryDirectDohBuzzHttp(bzId, sniSplit: true);
       if (splitWin != null) return splitWin;
-      final curlWin = await _tryWindowsCurlResolve(bzId);
-      if (curlWin != null) return curlWin;
       return await _tryWindowsHeadlessBrowser(bzId);
     }
 
@@ -3970,7 +4275,6 @@ class HybridEngine {
     String token,
     List<String> relays,
   ) async {
-    lastDiag = '';
     // 1. Buzzheavier:
     //    - Android Phone/TV: Native OkHttp Multi-DoH + SNI-Split inside Media3 -> PURE HTTPS URL directly (100% Hardware HDR/DV, 0 local proxy!)
     //    - Windows Laptop: Dart Multi-DoH + SNI-Split -> LocalDohStreamBridge (full-speed BUZZ DIRECT on any automatic DNS!)
@@ -3983,25 +4287,37 @@ class HybridEngine {
           // Pass pure HTTPS URL straight to Media3 for 100% Hardware HDR10 / HDR10+ / Dolby Vision!
           return buzz;
         }
-        // Windows / non-Android: verify final CDN via DoH (plain -> SNI-split) and wrap in LocalDohStreamBridge
+        // Windows / non-Android: verify final CDN via DoH (plain -> SNI-split) -> Windows Schannel curl.exe!
         final dohCheck = await DohResolver.resolveFinalAndProbeWithDoh(
           buzz.url,
           buzz.headers,
           preferSniSplit: buzz.sniSplit,
           timeout: const Duration(milliseconds: 5200),
         );
-        final finalTarget = StreamTarget(
-          dohCheck.finalUrl.isNotEmpty ? dohCheck.finalUrl : buzz.url,
-          buzz.headers,
-          'BUZZ DIRECT',
-          sniSplit: dohCheck.usedSniSplit || buzz.sniSplit,
-        );
         if (dohCheck.reachable) {
+          final finalTarget = StreamTarget(
+            dohCheck.finalUrl.isNotEmpty ? dohCheck.finalUrl : buzz.url,
+            buzz.headers,
+            'BUZZ DIRECT',
+            sniSplit: dohCheck.usedSniSplit || buzz.sniSplit,
+          );
           if (!finalTarget.sniSplit &&
               await _probe(finalTarget.url, finalTarget.headers, const Duration(milliseconds: 2200))) {
             return finalTarget;
           }
           return await LocalDohStreamBridge.instance.wrapTarget(finalTarget);
+        }
+        if (Platform.isWindows) {
+          final curlEff = await _probeCdnWithWindowsCurl(buzz.url, buzz.headers);
+          if (curlEff != null && curlEff.isNotEmpty) {
+            final curlTarget = StreamTarget(
+              curlEff,
+              buzz.headers,
+              'BUZZ DIRECT',
+              useCurl: true,
+            );
+            return await LocalDohStreamBridge.instance.wrapTarget(curlTarget);
+          }
         }
         lastDiag = 'CDN_BLK';
       } else {
@@ -9356,7 +9672,7 @@ class _CinePlayerScreenState extends State<CinePlayerScreen> with WidgetsBinding
     await _setMpvProp('demuxer-lavf-probesize', '4194304');
     await _setMpvProp('demuxer-lavf-analyzeduration', '2.0');
     await _setMpvProp('network-timeout', '15');
-    await _setMpvProp('stream-lavf-o', 'reconnect=1,reconnect_delay_max=2');
+    await _setMpvProp('stream-lavf-o', 'reconnect=1,reconnect_streamed=1,reconnect_delay_max=2');
 
     try {
       final np = player.platform as dynamic;
@@ -9933,6 +10249,7 @@ class _CinePlayerScreenState extends State<CinePlayerScreen> with WidgetsBinding
     _buf = _pendingSeek ?? Duration.zero;
     _nextEpDiskPreloadedIdx = -1;
     unawaited(NativeMediaPreloader.cancelPreload());
+    if (!forceFreshRoute) HybridEngine.lastDiag = '';
     if (mounted) {
       setState(() {
         _epIdx = epIndex;
@@ -11981,3 +12298,4 @@ class _SettingsTabState extends State<SettingsTab> {
     );
   }
 }
+Debugging file handling logic

@@ -2528,9 +2528,11 @@ class _LiquidTapState extends State<LiquidTap> {
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(14),
                   border: Border.all(color: Colors.white, width: 2.8),
-                  boxShadow: const [
-                    BoxShadow(color: Color(0x88FFFFFF), blurRadius: 12, spreadRadius: 1),
-                  ],
+                  boxShadow: DeviceEnv.isTv
+                      ? null
+                      : const [
+                          BoxShadow(color: Color(0x88FFFFFF), blurRadius: 12, spreadRadius: 1),
+                        ],
                 ),
                 child: widget.child,
               )
@@ -2550,7 +2552,7 @@ class _LiquidTapState extends State<LiquidTap> {
         if (hasFocus) {
           Scrollable.ensureVisible(
             context,
-            duration: const Duration(milliseconds: 180),
+            duration: Duration(milliseconds: DeviceEnv.isTv ? 120 : 180),
             curve: Curves.easeOutCubic,
             alignment: 0.35,
             alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
@@ -3297,6 +3299,9 @@ Future<void> main() async {
   TvRemoteController.install();
   if (DeviceEnv.isTv) {
     FocusManager.instance.highlightStrategy = FocusHighlightStrategy.alwaysTraditional;
+    // TV boxes have low RAM: a 250 MB decoded-image cache causes GC pauses = UI lag. Keep it smaller on TV.
+    PaintingBinding.instance.imageCache.maximumSize = 300;
+    PaintingBinding.instance.imageCache.maximumSizeBytes = 120 * 1024 * 1024;
   }
   if (Platform.isAndroid && !DeviceEnv.isTv) {
     try {
@@ -8820,7 +8825,7 @@ class _JioHotstarHeroCarouselState extends State<JioHotstarHeroCarousel> {
   void _startAutoSlide() {
     _autoTimer?.cancel();
     if (widget.items.length <= 1) return;
-    _autoTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+    _autoTimer = Timer.periodic(Duration(seconds: DeviceEnv.isTv ? 9 : 5), (_) {
       if (!mounted || _userDragging || _hasFocus || !_ctrl.hasClients || widget.items.length <= 1) return;
       final next = (_page + 1) % widget.items.length;
       _ctrl.animateToPage(
@@ -11627,8 +11632,9 @@ class _CinePlayerScreenState extends State<CinePlayerScreen> with WidgetsBinding
 
   Future<void> _ensureMediaKitInitialized() async {
     if (_mediaKitReady && _player != null && _controller != null) return;
+    // Windows: 4K remux/HEVC runs 50-100+ Mbps (~6-12 MB/s). A 24-32 MB buffer holds only ~3 sec => constant stutter.
     final int bufBytes = Platform.isWindows
-        ? 24 * 1024 * 1024
+        ? 160 * 1024 * 1024
         : (DeviceEnv.isTv ? 48 * 1024 * 1024 : 96 * 1024 * 1024);
     final player = Player(
       configuration: PlayerConfiguration(
@@ -11656,10 +11662,12 @@ class _CinePlayerScreenState extends State<CinePlayerScreen> with WidgetsBinding
     await _setMpvProp('cache-on-disk', 'no');
     await _setMpvProp('cache-pause', 'yes');
     await _setMpvProp('cache-pause-initial', 'no');
-    await _setMpvProp('cache-secs', Platform.isWindows ? '25' : (DeviceEnv.isTv ? '35' : '60'));
-    await _setMpvProp('demuxer-max-bytes', Platform.isWindows ? '32MiB' : (DeviceEnv.isTv ? '64MiB' : '128MiB'));
-    await _setMpvProp('demuxer-max-back-bytes', Platform.isWindows ? '8MiB' : (DeviceEnv.isTv ? '12MiB' : '32MiB'));
-    await _setMpvProp('demuxer-readahead-secs', Platform.isWindows ? '30' : (DeviceEnv.isTv ? '75' : '180'));
+    // After a stall, rebuffer a healthy chunk before resuming (default is only 1s => repeated pause/play stutter on slow links)
+    await _setMpvProp('cache-pause-wait', Platform.isWindows ? '6' : (DeviceEnv.isTv ? '8' : '10'));
+    await _setMpvProp('cache-secs', Platform.isWindows ? '60' : (DeviceEnv.isTv ? '35' : '60'));
+    await _setMpvProp('demuxer-max-bytes', Platform.isWindows ? '160MiB' : (DeviceEnv.isTv ? '64MiB' : '128MiB'));
+    await _setMpvProp('demuxer-max-back-bytes', Platform.isWindows ? '32MiB' : (DeviceEnv.isTv ? '12MiB' : '32MiB'));
+    await _setMpvProp('demuxer-readahead-secs', Platform.isWindows ? '60' : (DeviceEnv.isTv ? '75' : '180'));
     await _setMpvProp('demuxer-lavf-probesize', Platform.isWindows ? '1048576' : '2097152');
     await _setMpvProp('demuxer-lavf-analyzeduration', Platform.isWindows ? '0.8' : '1.2');
     if (DeviceEnv.isTv) {
@@ -11669,6 +11677,14 @@ class _CinePlayerScreenState extends State<CinePlayerScreen> with WidgetsBinding
     if (Platform.isWindows) {
       await _setMpvProp('vd-lavc-threads', '4');
       await _setMpvProp('framedrop', 'vo');
+      // Light GPU load for weak integrated graphics (office/government laptops) at 4K
+      await _setMpvProp('video-sync', 'audio');
+      await _setMpvProp('interpolation', 'no');
+      await _setMpvProp('scale', 'bilinear');
+      await _setMpvProp('cscale', 'bilinear');
+      await _setMpvProp('dscale', 'bilinear');
+      await _setMpvProp('deband', 'no');
+      await _setMpvProp('dither-depth', 'no');
     }
     await _setMpvProp('network-timeout', '20');
     await _setMpvProp('stream-lavf-o', 'reconnect=1,reconnect_streamed=1,reconnect_delay_max=2');

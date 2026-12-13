@@ -2339,7 +2339,28 @@ class TvRemoteController {
     } catch (_) {}
   }
 
+  // Timestamp of the last arrow key this handler already consumed.
+  // The app-level Shortcuts (DirectionalFocusIntent) must NOT move focus again for the same key press,
+  // otherwise 1 press = 2 steps and the middle card gets skipped.
+  static int _lastConsumedArrowMs = 0;
+  static bool get arrowJustConsumed =>
+      (DateTime.now().millisecondsSinceEpoch - _lastConsumedArrowMs) < 60;
+
   static bool _onHardwareKey(KeyEvent event) {
+    final bool handled = _onHardwareKeyImpl(event);
+    if (handled && (event is KeyDownEvent || event is KeyRepeatEvent)) {
+      final k = event.logicalKey;
+      if (k == LogicalKeyboardKey.arrowUp ||
+          k == LogicalKeyboardKey.arrowDown ||
+          k == LogicalKeyboardKey.arrowLeft ||
+          k == LogicalKeyboardKey.arrowRight) {
+        _lastConsumedArrowMs = DateTime.now().millisecondsSinceEpoch;
+      }
+    }
+    return handled;
+  }
+
+  static bool _onHardwareKeyImpl(KeyEvent event) {
     if (!Platform.isAndroid) return false;
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) return false;
 
@@ -3255,6 +3276,15 @@ class _CineImageState extends State<CineImage> {
   }
 }
 
+/// Directional focus action that skips the move if TvRemoteController already did it for this key press.
+class DedupDirectionalFocusAction extends DirectionalFocusAction {
+  @override
+  void invoke(DirectionalFocusIntent intent) {
+    if (TvRemoteController.arrowJustConsumed) return;
+    super.invoke(intent);
+  }
+}
+
 // ================= APP ENTRY =================
 
 Future<void> main() async {
@@ -3292,6 +3322,10 @@ class CineVaultApp extends StatelessWidget {
     return MaterialApp(
       title: 'CineVault',
       debugShowCheckedModeBanner: false,
+      actions: <Type, Action<Intent>>{
+        ...WidgetsApp.defaultActions,
+        DirectionalFocusIntent: DedupDirectionalFocusAction(),
+      },
       shortcuts: <ShortcutActivator, Intent>{
         ...WidgetsApp.defaultShortcuts,
         const SingleActivator(LogicalKeyboardKey.arrowUp): const DirectionalFocusIntent(TraversalDirection.up),

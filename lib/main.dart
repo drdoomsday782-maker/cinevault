@@ -7045,11 +7045,15 @@ class _RootGateState extends State<RootGate>
           final id = toStrSafe(m['id']);
           final rootRank = rootTop10Order[id] ?? 0;
           final parsedRank = parseTop10Rank(m);
-          final finalRank = parsedRank > 0 ? parsedRank : rootRank;
-          final inTop10 = finalRank > 0 || isTop10Item(m);
+          // If the admin panel wrote an explicit top10 flag and it is OFF, the item is NOT in Top 10
+          // (ignore legacy root-level top10 list / category text).
+          final bool top10Off = m.containsKey('top10') && !isTruthyFlag(m['top10']) && parsedRank == 0;
+          final finalRank = parsedRank > 0 ? parsedRank : (top10Off ? 0 : rootRank);
+          final inTop10 = finalRank > 0 || (!top10Off && isTop10Item(m));
           return <String, dynamic>{
             ...m,
-            'for_you': isTruthyFlag(m['for_you']) || isTruthyFlag(m['featured']),
+            // Admin "Hero / For You Slide" checkbox writes `featured`; when present it decides (legacy for_you ignored).
+            'for_you': m.containsKey('featured') ? isTruthyFlag(m['featured']) : isTruthyFlag(m['for_you']),
             'top_10': inTop10,
             'top_10_rank': finalRank,
             'rating': toStrSafe(m['rating'] ?? m['stars'], '8.4'),
@@ -7939,10 +7943,13 @@ class _MainShellState extends State<MainShell> {
       final id = toStrSafe(c['id']);
       if (seenIds.add(id)) deckItems.add(c);
     }
-    for (final c in filteredCatalog) {
-      if (deckItems.length >= 8) break;
-      final id = toStrSafe(c['id']);
-      if (seenIds.add(id)) deckItems.add(c);
+    // Fallback filler only when NO item is ticked as Hero (otherwise un-ticked titles keep coming back into the slide).
+    if (deckItems.isEmpty) {
+      for (final c in filteredCatalog) {
+        if (deckItems.length >= 8) break;
+        final id = toStrSafe(c['id']);
+        if (seenIds.add(id)) deckItems.add(c);
+      }
     }
 
     final top10Raw = filteredCatalog.where((c) => isTop10Item(c)).toList();

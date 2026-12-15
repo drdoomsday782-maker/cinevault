@@ -12,6 +12,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_displaymode/flutter_displaymode.dart';
+import 'package:flutter_foreground_task/flutter_foreground_task.dart' as fft;
 import 'package:http/http.dart' as http;
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
@@ -2346,6 +2347,13 @@ class TvRemoteController {
   static bool get arrowJustConsumed =>
       (DateTime.now().millisecondsSinceEpoch - _lastConsumedArrowMs) < 60;
 
+  // A screen (e.g. the video player) can register a deterministic D-pad navigator.
+  // It returns true if it handled (moved focus OR intentionally blocked) the key.
+  static final List<bool Function(TraversalDirection, FocusNode)> _navOverrides =
+      <bool Function(TraversalDirection, FocusNode)>[];
+  static void pushNavOverride(bool Function(TraversalDirection, FocusNode) cb) => _navOverrides.add(cb);
+  static void popNavOverride(bool Function(TraversalDirection, FocusNode) cb) => _navOverrides.remove(cb);
+
   static bool _onHardwareKey(KeyEvent event) {
     final bool handled = _onHardwareKeyImpl(event);
     if (handled && (event is KeyDownEvent || event is KeyRepeatEvent)) {
@@ -2462,6 +2470,24 @@ class TvRemoteController {
             ? TraversalDirection.down
             : (isLeft ? TraversalDirection.left : TraversalDirection.right));
 
+    // Areas wrapped in TvDirectionLock swallow the blocked directions (focus never escapes sideways).
+    final lock = primary.context?.findAncestorWidgetOfExactType<TvDirectionLock>();
+    if (lock != null && lock.blocked.contains(dir)) {
+      return true;
+    }
+
+    // Screen-specific deterministic navigation (player controls etc.)
+    if (_navOverrides.isNotEmpty) {
+      bool overridden = false;
+      try {
+        overridden = _navOverrides.last(dir, primary);
+      } catch (_) {}
+      if (overridden) {
+        _lastFocusChangeMs = DateTime.now().millisecondsSinceEpoch;
+        return true;
+      }
+    }
+
     if (primary.focusInDirection(dir)) {
       _lastFocusChangeMs = DateTime.now().millisecondsSinceEpoch;
       return true;
@@ -2555,7 +2581,11 @@ class _LiquidTapState extends State<LiquidTap> {
             duration: Duration(milliseconds: DeviceEnv.isTv ? 120 : 180),
             curve: Curves.easeOutCubic,
             alignment: 0.35,
-            alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+            // keepVisibleAtEnd ignores `alignment` and never scrolls back UP. On TV the focused item
+            // settles at a steady position (Netflix style) when moving in any direction.
+            alignmentPolicy: DeviceEnv.isTv
+                ? ScrollPositionAlignmentPolicy.explicit
+                : ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
           );
         }
       },
@@ -3278,6 +3308,41 @@ class _CineImageState extends State<CineImage> {
   }
 }
 
+/// Focus request used by directional traversal. On TV, widgets built with LiquidTap scroll themselves smoothly,
+/// so we only request focus there; everything else keeps Flutter's default ensureVisible behaviour.
+void tvRequestFocus(
+  FocusNode node, {
+  ScrollPositionAlignmentPolicy? alignmentPolicy,
+  double? alignment,
+  Duration? duration,
+  Curve? curve,
+}) {
+  node.requestFocus();
+  final BuildContext? ctx = node.context;
+  if (ctx == null) return;
+  if (DeviceEnv.isTv && ctx.findAncestorWidgetOfExactType<LiquidTap>() != null) return;
+  Scrollable.ensureVisible(
+    ctx,
+    alignment: alignment ?? 1.0,
+    alignmentPolicy: alignmentPolicy ?? ScrollPositionAlignmentPolicy.explicit,
+    duration: duration ?? Duration.zero,
+    curve: curve ?? Curves.ease,
+  );
+}
+
+/// Wrap a widget: the D-pad directions in [blocked] can not move focus out of it (TV only effect).
+class TvDirectionLock extends StatelessWidget {
+  final Set<TraversalDirection> blocked;
+  final Widget child;
+  const TvDirectionLock({
+    super.key,
+    this.blocked = const {TraversalDirection.left, TraversalDirection.right},
+    required this.child,
+  });
+  @override
+  Widget build(BuildContext context) => child;
+}
+
 /// Directional focus action that skips the move if TvRemoteController already did it for this key press.
 class DedupDirectionalFocusAction extends DirectionalFocusAction {
   @override
@@ -3399,7 +3464,11 @@ class CineVaultApp extends StatelessWidget {
         ),
         splashFactory: InkSparkle.splashFactory,
       ),
-      builder: (context, child) => BuzzWebViewHost(child: child ?? const SizedBox.shrink()),
+      builder: (context, child) => FocusTraversalGroup(
+        // LiquidTap does ONE smooth scroll on TV; stop Flutter's competing instant scroll.
+        policy: ReadingOrderTraversalPolicy(requestFocusCallback: tvRequestFocus),
+        child: BuzzWebViewHost(child: child ?? const SizedBox.shrink()),
+      ),
       home: const RootGate(),
     );
   }
@@ -6226,6 +6295,85 @@ class BuzzKeepAliveEngine {
   }
 }
 
+/// Keeps the app process alive (Android foreground service + notification) while downloads are running,
+/// so downloads continue when the user leaves the app / turns the screen off.
+@pragma('vm:entry-point')
+void downloadKeepAliveStartCallback() {
+  fft.FlutterForegroundTask.setTaskHandler(_DownloadKeepAliveHandler());
+}
+
+class _DownloadKeepAliveHandler extends fft.TaskHandler {
+  @override
+  Future<void> onStart(DateTime timestamp, fft.TaskStarter starter) async {}
+
+  @override
+  void onRepeatEvent(DateTime timestamp) {}
+
+  @override
+  Future<void> onDestroy(DateTime timestamp) async {}
+}
+
+class DownloadKeepAlive {
+  static bool _inited = false;
+
+  static void _init() {
+    if (_inited) return;
+    fft.FlutterForegroundTask.init(
+      androidNotificationOptions: fft.AndroidNotificationOptions(
+        channelId: 'cinevault_downloads',
+        channelName: 'Downloads',
+        channelDescription: 'Keeps downloads running in the background',
+        onlyAlertOnce: true,
+      ),
+      iosNotificationOptions: const fft.IOSNotificationOptions(
+        showNotification: false,
+        playSound: false,
+      ),
+      foregroundTaskOptions: fft.ForegroundTaskOptions(
+        eventAction: fft.ForegroundTaskEventAction.nothing(),
+        autoRunOnBoot: false,
+        autoRunOnMyPackageReplaced: false,
+        allowWakeLock: true,
+        allowWifiLock: true,
+      ),
+    );
+    _inited = true;
+  }
+
+  /// [running] = number of active downloads. >0 starts/updates the service, 0 stops it.
+  static Future<void> sync(int running, String text) async {
+    if (!Platform.isAndroid) return;
+    try {
+      _init();
+      if (running > 0) {
+        final perm = await fft.FlutterForegroundTask.checkNotificationPermission();
+        if (perm != fft.NotificationPermission.granted) {
+          await fft.FlutterForegroundTask.requestNotificationPermission();
+        }
+        if (await fft.FlutterForegroundTask.isRunningService) {
+          await fft.FlutterForegroundTask.updateService(
+            notificationTitle: 'CineVault • Downloading',
+            notificationText: text,
+          );
+        } else {
+          await fft.FlutterForegroundTask.startService(
+            serviceId: 4711,
+            notificationTitle: 'CineVault • Downloading',
+            notificationText: text,
+            callback: downloadKeepAliveStartCallback,
+          );
+        }
+      } else {
+        if (await fft.FlutterForegroundTask.isRunningService) {
+          await fft.FlutterForegroundTask.stopService();
+        }
+      }
+    } catch (_) {
+      // Never let the keep-alive helper break the download itself.
+    }
+  }
+}
+
 class ActiveDownload {
   final String id;
   final String itemId;
@@ -6287,6 +6435,44 @@ class VaultManager extends ChangeNotifier {
 
   final Map<String, ActiveDownload> active = {};
   List<Map<String, dynamic>> completed = [];
+
+  int _svcLastCount = 0;
+  int _svcLastUpdateMs = 0;
+
+  @override
+  void notifyListeners() {
+    super.notifyListeners();
+    _syncKeepAlive();
+  }
+
+  void _syncKeepAlive() {
+    int running = 0;
+    int received = 0;
+    int total = 0;
+    String firstTitle = '';
+    for (final t in active.values) {
+      if (t.cancelled || t.canRetry) continue;
+      running++;
+      received += t.receivedBytes;
+      total += t.totalBytes;
+      if (firstTitle.isEmpty) firstTitle = t.title;
+    }
+    final int now = DateTime.now().millisecondsSinceEpoch;
+    if (running == _svcLastCount && (running == 0 || now - _svcLastUpdateMs < 3000)) return;
+    _svcLastCount = running;
+    _svcLastUpdateMs = now;
+    final int pct = total > 0 ? (received * 100 / total).clamp(0, 100).toInt() : 0;
+    final String text = running == 1 ? '$firstTitle • $pct%' : '$running downloads • $pct%';
+    unawaited(DownloadKeepAlive.sync(running, text));
+  }
+
+  /// Called when the app comes back to foreground: restart downloads that stopped (they resume from the partial file).
+  void resumeStalled() {
+    final ids = active.values.where((t) => t.canRetry && !t.cancelled).map((t) => t.id).toList();
+    for (final id in ids) {
+      retry(id);
+    }
+  }
 
   Future<Directory> _vaultDir() async {
     final dir = await getApplicationSupportDirectory();
@@ -6375,7 +6561,7 @@ class VaultManager extends ChangeNotifier {
     final failedKeys = <String>[];
     int expectedFileSize = 0;
 
-    for (int attempt = 0; attempt < 8; attempt++) {
+    for (int attempt = 0; attempt < 20; attempt++) {
       if (task.cancelled) break;
       IOSink? sink;
       HttpClient? client;
@@ -6521,16 +6707,26 @@ class VaultManager extends ChangeNotifier {
           notifyListeners();
           return;
         }
-      } catch (_) {
+      } catch (e) {
         try {
           await sink?.close();
         } catch (_) {}
         client?.close(force: true);
         ResolvePreloadCache.instance.invalidateWarmTarget(activeUrl);
-        if (currentMirrorKey.isNotEmpty && !failedKeys.contains(currentMirrorKey)) {
+        // Network drop / app in background = not the mirror's fault: keep the mirror, wait, resume from partial file.
+        final bool netErr = (e is IOException && e is! FileSystemException) ||
+            e is TimeoutException ||
+            e.toString().contains('Stream interrupted');
+        if (!netErr && currentMirrorKey.isNotEmpty && !failedKeys.contains(currentMirrorKey)) {
           failedKeys.add(currentMirrorKey);
         }
-        if (task.cancelled || folderId.isEmpty) break;
+        if (task.cancelled) break;
+        if (folderId.isEmpty && !netErr) break;
+        if (netErr) {
+          task.status = 'Waiting for network...';
+          notifyListeners();
+          await Future.delayed(Duration(seconds: min(3 + attempt * 2, 20)));
+        }
       }
     }
 
@@ -6665,6 +6861,7 @@ class _RootGateState extends State<RootGate>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _inForeground = true;
+      VaultManager.instance.resumeStalled();
       _startForegroundTimer();
       if (_userName.isNotEmpty && !_needWelcome) {
         final now = DateTime.now().millisecondsSinceEpoch;
@@ -10152,6 +10349,7 @@ class _DetailScreenState extends State<DetailScreen> {
                         if (serverSeasons.length > 1)
                           _seasonDropdown(
                             label: toStrSafe(serverSeasons[_serverSeasonIdx]['name'], 'Season ${_serverSeasonIdx + 1}'),
+                            selected: _serverSeasonIdx,
                             items: List.generate(
                               serverSeasons.length,
                               (i) => toStrSafe(serverSeasons[i]['name'], 'Season ${i + 1}'),
@@ -10170,6 +10368,7 @@ class _DetailScreenState extends State<DetailScreen> {
                         else if (fileSeasons.length > 1)
                           _seasonDropdown(
                             label: 'Season $_selectedFileSeason',
+                            selected: fileSeasons.indexOf(_selectedFileSeason).clamp(0, fileSeasons.length - 1).toInt(),
                             items: fileSeasons.map((s) => 'Season $s').toList(),
                             onPicked: (idx) {
                               setState(() {
@@ -10203,7 +10402,7 @@ class _DetailScreenState extends State<DetailScreen> {
                           ? epPos
                           : (isResumeEp && savedPos > 2 ? savedPos : 0);
 
-                      return RepaintBoundary(
+                      return TvDirectionLock(child: RepaintBoundary(
                         child: Padding(
                           padding: const EdgeInsets.only(bottom: 12),
                           child: LiquidTap(
@@ -10358,7 +10557,7 @@ class _DetailScreenState extends State<DetailScreen> {
                             ),
                           ),
                         ),
-                      );
+                      ));
                     }),
                   ],
                   ...(() {
@@ -10471,7 +10670,46 @@ class _DetailScreenState extends State<DetailScreen> {
     required String label,
     required List<String> items,
     required void Function(int) onPicked,
+    int selected = 0,
   }) {
+    if (DeviceEnv.isTv) {
+      // TV: Netflix/Hotstar style horizontal season chips. Left/Right = move, OK = pick.
+      return Flexible(
+        child: Align(
+          alignment: Alignment.centerRight,
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: List.generate(items.length, (i) {
+                final bool active = i == selected;
+                return Padding(
+                  padding: const EdgeInsets.only(left: 8),
+                  child: LiquidTap(
+                    onTap: () => onPicked(i),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+                      decoration: BoxDecoration(
+                        color: active ? Colors.white : Colors.white.withAlpha(22),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Text(
+                        items[i],
+                        style: TextStyle(
+                          fontWeight: FontWeight.w800,
+                          fontSize: 13,
+                          color: active ? Colors.black : Colors.white,
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              }),
+            ),
+          ),
+        ),
+      );
+    }
     return PopupMenuButton<int>(
       color: const Color(0xFF141824),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
@@ -10602,6 +10840,12 @@ class _CinePlayerScreenState extends State<CinePlayerScreen> with WidgetsBinding
   Timer? _progressSaveTimer;
   final FocusNode _playerRootFocus = FocusNode();
   final FocusNode _playPauseFocus = FocusNode();
+  final FocusNode _backFocus = FocusNode();
+  final FocusNode _rewFocus = FocusNode();
+  final FocusNode _fwdFocus = FocusNode();
+  final Map<int, FocusNode> _pillFocusMap = <int, FocusNode>{};
+  final List<FocusNode> _pillOrder = <FocusNode>[];
+  int _lastPillIdx = 0;
 
   Duration? _pendingSeek;
   bool _seekApplied = false;
@@ -11235,6 +11479,7 @@ class _CinePlayerScreenState extends State<CinePlayerScreen> with WidgetsBinding
   @override
   void initState() {
     super.initState();
+    if (DeviceEnv.isTv) TvRemoteController.pushNavOverride(_tvNav);
     TvRemoteController.inPlayer = true;
     TvRemoteController.playerControlsVisible = false;
     WidgetsBinding.instance.addObserver(this);
@@ -13069,6 +13314,7 @@ class _CinePlayerScreenState extends State<CinePlayerScreen> with WidgetsBinding
 
   @override
   void dispose() {
+    TvRemoteController.popNavOverride(_tvNav);
     TvRemoteController.inPlayer = false;
     TvRemoteController.resetModal();
     TvRemoteController.playerControlsVisible = false;
@@ -13088,6 +13334,12 @@ class _CinePlayerScreenState extends State<CinePlayerScreen> with WidgetsBinding
     _player?.dispose();
     _playerRootFocus.dispose();
     _playPauseFocus.dispose();
+    _backFocus.dispose();
+    _rewFocus.dispose();
+    _fwdFocus.dispose();
+    for (final n in _pillFocusMap.values) {
+      n.dispose();
+    }
     _posNotifier.dispose();
     _bufNotifier.dispose();
     _durNotifier.dispose();
@@ -13159,6 +13411,58 @@ class _CinePlayerScreenState extends State<CinePlayerScreen> with WidgetsBinding
       _lastHoverWakeMs = now;
       _scheduleAutoHide();
     }
+  }
+
+  /// TV remote navigation for the player controls (fixed layout, no geometry guessing):
+  ///   [Back]
+  ///   [-10] [Play/Pause] [+10]
+  ///   [Lock] [Speed] [Quality] ... pills row
+  bool _tvNav(TraversalDirection dir, FocusNode primary) {
+    if (!mounted || !DeviceEnv.isTv || !_showControls || _locked) return false;
+    final mid = <FocusNode>[_rewFocus, _playPauseFocus, _fwdFocus];
+    final int mi = mid.indexOf(primary);
+    final int pi = _pillOrder.indexOf(primary);
+    final bool isBack = identical(primary, _backFocus);
+    if (!isBack && mi < 0 && pi < 0) return false; // some other widget (sheet etc.) -> default navigation
+    _scheduleAutoHide();
+
+    FocusNode? target;
+    if (isBack) {
+      if (dir == TraversalDirection.down) target = _playPauseFocus;
+    } else if (mi >= 0) {
+      switch (dir) {
+        case TraversalDirection.left:
+          if (mi > 0) target = mid[mi - 1];
+          break;
+        case TraversalDirection.right:
+          if (mi < mid.length - 1) target = mid[mi + 1];
+          break;
+        case TraversalDirection.up:
+          target = _backFocus;
+          break;
+        case TraversalDirection.down:
+          if (_pillOrder.isNotEmpty) target = _pillOrder[_lastPillIdx.clamp(0, _pillOrder.length - 1).toInt()];
+          break;
+      }
+    } else {
+      switch (dir) {
+        case TraversalDirection.left:
+          if (pi > 0) target = _pillOrder[pi - 1];
+          break;
+        case TraversalDirection.right:
+          if (pi < _pillOrder.length - 1) target = _pillOrder[pi + 1];
+          break;
+        case TraversalDirection.up:
+          target = _playPauseFocus;
+          break;
+        case TraversalDirection.down:
+          break;
+      }
+      final int idxNow = target != null ? _pillOrder.indexOf(target) : pi;
+      if (idxNow >= 0) _lastPillIdx = idxNow;
+    }
+    if (target != null && target.canRequestFocus) target.requestFocus();
+    return true; // always consumed: focus never jumps to random places
   }
 
   KeyEventResult _handlePlayerKeyEvent(FocusNode node, KeyEvent event) {
@@ -13262,6 +13566,7 @@ class _CinePlayerScreenState extends State<CinePlayerScreen> with WidgetsBinding
   @override
   Widget build(BuildContext context) {
     TvRemoteController.playerControlsVisible = _showControls;
+    _pillOrder.clear();
     final introEnd = toIntSafe(widget.item['intro_end'], 90);
     final ep = _currentEpisode;
     final nextEp = (widget.offlineFilePath == null && _epIdx + 1 < _episodes.length)
@@ -13619,6 +13924,7 @@ class _CinePlayerScreenState extends State<CinePlayerScreen> with WidgetsBinding
                             Row(
                               children: [
                                 LiquidTap(
+                                  focusNode: _backFocus,
                                   onTap: () {
                                     _persistProgressNow();
                                     Navigator.pop(context);
@@ -13656,6 +13962,7 @@ class _CinePlayerScreenState extends State<CinePlayerScreen> with WidgetsBinding
                               mainAxisAlignment: MainAxisAlignment.center,
                               children: [
                                 LiquidTap(
+                                  focusNode: _rewFocus,
                                   onTap: () {
                                     _triggerDoubleTapSeek(true);
                                     _scheduleAutoHide();
@@ -13693,6 +14000,7 @@ class _CinePlayerScreenState extends State<CinePlayerScreen> with WidgetsBinding
                                 ),
                                 const SizedBox(width: 32),
                                 LiquidTap(
+                                  focusNode: _fwdFocus,
                                   onTap: () {
                                     _triggerDoubleTapSeek(false);
                                     _scheduleAutoHide();
@@ -13851,9 +14159,12 @@ class _CinePlayerScreenState extends State<CinePlayerScreen> with WidgetsBinding
   }
 
   Widget _playerPill(IconData icon, String label, VoidCallback onTap) {
+    final FocusNode pillNode = _pillFocusMap.putIfAbsent(icon.codePoint, () => FocusNode());
+    _pillOrder.add(pillNode);
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 5),
       child: LiquidTap(
+        focusNode: pillNode,
         onTap: onTap,
         child: FastLiquidGlass(
           borderRadius: 14,

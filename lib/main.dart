@@ -2113,6 +2113,57 @@ class StudioHubHelper {
     return result;
   }
 
+  static int _releaseYear(Map<String, dynamic> m) {
+    final y = toIntSafe(m['year'], 0);
+    if (y > 0) return y;
+    final rd = toStrSafe(m['release_date'] ?? m['releaseDate']);
+    if (rd.length >= 4) return toIntSafe(rd.substring(0, 4), 0);
+    return 0;
+  }
+
+  /// Release order (oldest -> newest). An explicit `hub_order` / `order` / `sequence` number set on a title wins.
+  /// Titles without a year go last; equal years keep their original order.
+  /// Order list written by the admin panel ("Order" button on a hub): ids in the exact display order.
+  static List<String> orderList(Map<String, dynamic> hub) {
+    return _toFlexibleList(hub['itemOrder'] ?? hub['item_order'])
+        .map((e) => e.toString().trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+  }
+
+  static List<Map<String, dynamic>> sortInOrder(List<Map<String, dynamic>> items, [List<String> order = const <String>[]]) {
+    final Map<String, int> pos = <String, int>{
+      for (int i = 0; i < order.length; i++) order[i]: i,
+    };
+    int posOf(Map<String, dynamic> m) => pos[toStrSafe(m['id']).trim()] ?? -1;
+    final indexed = <MapEntry<int, Map<String, dynamic>>>[
+      for (int i = 0; i < items.length; i++) MapEntry<int, Map<String, dynamic>>(i, items[i]),
+    ];
+    int explicitOrder(Map<String, dynamic> m) => toIntSafe(m['hub_order'] ?? m['order'] ?? m['sequence'], 0);
+    indexed.sort((a, b) {
+      final int ap = posOf(a.value);
+      final int bp = posOf(b.value);
+      if (ap >= 0 && bp >= 0) return ap.compareTo(bp);
+      if (ap >= 0) return -1;
+      if (bp >= 0) return 1;
+      final int ao = explicitOrder(a.value);
+      final int bo = explicitOrder(b.value);
+      if (ao > 0 && bo > 0 && ao != bo) return ao.compareTo(bo);
+      if (ao > 0 && bo == 0) return -1;
+      if (ao == 0 && bo > 0) return 1;
+      final int ay = _releaseYear(a.value);
+      final int by = _releaseYear(b.value);
+      if (ay == 0 && by != 0) return 1;
+      if (ay != 0 && by == 0) return -1;
+      if (ay != by) return ay.compareTo(by);
+      final String ad = toStrSafe(a.value['release_date'] ?? a.value['releaseDate']);
+      final String bd = toStrSafe(b.value['release_date'] ?? b.value['releaseDate']);
+      if (ad.isNotEmpty && bd.isNotEmpty && ad != bd) return ad.compareTo(bd);
+      return a.key.compareTo(b.key);
+    });
+    return indexed.map((e) => e.value).toList();
+  }
+
   static List<Map<String, dynamic>> extractHubAllItems(
     Map<String, dynamic> hub,
     List<Map<String, dynamic>> catalog,
@@ -7511,6 +7562,9 @@ class _MainShellState extends State<MainShell> {
   List<Map<String, dynamic>> _continueList = [];
   List<String> _myListIds = [];
   String _search = '';
+  String _searchType = 'All'; // All / Movies / Series
+  final TextEditingController _searchCtrl = TextEditingController();
+  List<String> _recentSearches = <String>[];
   String _selectedFilter = 'All';
   bool _resumingDirect = false;
   bool _syncingManual = false;
@@ -7575,7 +7629,65 @@ class _MainShellState extends State<MainShell> {
     setState(() {
       _continueList = cwList;
       _myListIds = p.getStringList('my_list') ?? <String>[];
+      _recentSearches = p.getStringList('recent_searches') ?? <String>[];
     });
+  }
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _rememberSearch(String raw) async {
+    final q = raw.trim();
+    if (q.length < 2) return;
+    final next = <String>[q, ..._recentSearches.where((e) => e.toLowerCase() != q.toLowerCase())];
+    if (next.length > 8) next.removeRange(8, next.length);
+    if (mounted) setState(() => _recentSearches = next);
+    try {
+      final p = await SharedPreferences.getInstance();
+      await p.setStringList('recent_searches', next);
+    } catch (_) {}
+  }
+
+  Future<void> _clearRecentSearches() async {
+    if (mounted) setState(() => _recentSearches = <String>[]);
+    try {
+      final p = await SharedPreferences.getInstance();
+      await p.remove('recent_searches');
+    } catch (_) {}
+  }
+
+  Widget _searchChip(String label, bool selected, VoidCallback onTap, {IconData? icon}) {
+    return LiquidTap(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(18),
+          color: selected ? Colors.white : Colors.white.withAlpha(16),
+          border: Border.all(color: selected ? Colors.white : Colors.white.withAlpha(36)),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (icon != null) ...[
+              Icon(icon, size: 14, color: selected ? Colors.black : Colors.white70),
+              const SizedBox(width: 5),
+            ],
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w800,
+                color: selected ? Colors.black : Colors.white,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Future<void> _toggleMyList(String id) async {
@@ -7962,6 +8074,9 @@ class _MainShellState extends State<MainShell> {
       return 0;
     });
     final top10Items = top10Raw.take(10).toList();
+    // Admin adds new titles at the front of the catalog, so the first items are the newest.
+    final List<Map<String, dynamic>> recentItems =
+        (_selectedFilter == 'All' && filteredCatalog.length >= 8) ? filteredCatalog.take(12).toList() : <Map<String, dynamic>>[];
 
     final movies = filteredCatalog.where((c) => toStrSafe(c['type'], 'movie') == 'movie').toList();
     final series = filteredCatalog.where((c) => toStrSafe(c['type']) == 'series').toList();
@@ -8402,6 +8517,7 @@ class _MainShellState extends State<MainShell> {
                 ),
               ),
             if (top10Items.isNotEmpty) SliverToBoxAdapter(child: _top10Row(top10Items)),
+            if (recentItems.isNotEmpty) SliverToBoxAdapter(child: _posterRow('Recently Added', 'recent', recentItems)),
             if (myList.isNotEmpty) SliverToBoxAdapter(child: _posterRow('My List', 'mylist', myList)),
             ...(() {
               final hubRowsOnHome = <Widget>[];
@@ -8739,6 +8855,9 @@ class _MainShellState extends State<MainShell> {
   Widget _buildSearch() {
     final q = _search.toLowerCase();
     final hits = widget.catalog.where((c) {
+      final String t = toStrSafe(c['type'], 'movie');
+      if (_searchType == 'Movies' && t != 'movie') return false;
+      if (_searchType == 'Series' && t != 'series') return false;
       return toStrSafe(c['title']).toLowerCase().contains(q) ||
           toStrSafe(c['genres']).toLowerCase().contains(q) ||
           toStrSafe(c['languages']).toLowerCase().contains(q);
@@ -8753,8 +8872,11 @@ class _MainShellState extends State<MainShell> {
               borderRadius: 18,
               tintAlpha: 0.12,
               child: TvTextField(
+                controller: _searchCtrl,
                 textInputAction: TextInputAction.search,
                 onChanged: (v) => setState(() => _search = v),
+                // On TV, passing onSubmitted stops TvTextField from re-focusing itself; recent searches are saved on result tap there.
+                onSubmitted: DeviceEnv.isTv ? null : (v) => _rememberSearch(v),
                 decoration: const InputDecoration(
                   prefixIcon: Icon(Icons.search_rounded, color: Colors.white70),
                   hintText: 'Search movies, series, Marvel, genres...',
@@ -8765,6 +8887,40 @@ class _MainShellState extends State<MainShell> {
               ),
             ),
           ),
+          SizedBox(
+            height: 40,
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              children: [
+                for (final t in const ['All', 'Movies', 'Series'])
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: _searchChip(t, _searchType == t, () => setState(() => _searchType = t)),
+                  ),
+              ],
+            ),
+          ),
+          if (_search.trim().isEmpty && _recentSearches.isNotEmpty)
+            SizedBox(
+              height: 48,
+              child: ListView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                children: [
+                  for (final r in _recentSearches)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: _searchChip(r, false, () {
+                        _searchCtrl.text = r;
+                        _searchCtrl.selection = TextSelection.collapsed(offset: r.length);
+                        setState(() => _search = r);
+                      }, icon: Icons.history_rounded),
+                    ),
+                  _searchChip('Clear', false, _clearRecentSearches, icon: Icons.close_rounded),
+                ],
+              ),
+            ),
           Expanded(
             child: GridView.builder(
               cacheExtent: 900,
@@ -8783,7 +8939,10 @@ class _MainShellState extends State<MainShell> {
                 final tag = 'hero_search_${toStrSafe(hits[i]['id'])}_$i';
                 return RepaintBoundary(
                   child: LiquidTap(
-                    onTap: () => _openDetail(hits[i], heroTag: tag),
+                    onTap: () {
+                      _rememberSearch(_search);
+                      _openDetail(hits[i], heroTag: tag);
+                    },
                     child: Hero(
                       tag: tag,
                       child: ClipRRect(
@@ -9330,6 +9489,60 @@ class HubScreen extends StatelessWidget {
     final hubName = toStrSafe(hub['name']);
     final logoUrl = StudioHubHelper.resolveLogoUrl(hub);
     final accent = StudioHubHelper.accentColor(hub);
+    final hubOrder = StudioHubHelper.orderList(hub);
+    final hubMovies = StudioHubHelper.sortInOrder(
+      hubItems.where((e) => toStrSafe(e['type'], 'movie') != 'series').toList(),
+      hubOrder,
+    );
+    final hubSeries = StudioHubHelper.sortInOrder(
+      hubItems.where((e) => toStrSafe(e['type'], 'movie') == 'series').toList(),
+      hubOrder,
+    );
+
+    List<Widget> gridSection(String title, List<Map<String, dynamic>> items, String kind) {
+      if (items.isEmpty) return <Widget>[];
+      return <Widget>[
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 22, 16, 12),
+            child: Text(title, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+          ),
+        ),
+        SliverPadding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          sliver: SliverGrid(
+            delegate: SliverChildBuilderDelegate(
+              (_, i) {
+                final tag = 'hero_hubgrid_${hubId}_${kind}_${toStrSafe(items[i]['id'])}_$i';
+                return RepaintBoundary(
+                  child: LiquidTap(
+                    onTap: () => onTapItem(items[i], tag),
+                    child: Hero(
+                      tag: tag,
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(13),
+                        child: CineImage(
+                          url: toStrSafe(items[i]['poster']),
+                          decodeWidth: 320,
+                          fit: BoxFit.cover,
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+              childCount: items.length,
+            ),
+            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: screenW >= 1100 ? 6 : (screenW >= 760 ? 5 : 3),
+              childAspectRatio: 0.66,
+              mainAxisSpacing: 11,
+              crossAxisSpacing: 11,
+            ),
+          ),
+        ),
+      ];
+    }
 
     return Scaffold(
       body: CustomScrollView(
@@ -9506,47 +9719,8 @@ class HubScreen extends StatelessWidget {
               ),
             );
           }),
-          if (hubItems.isNotEmpty)
-            SliverToBoxAdapter(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(16, 22, 16, 12),
-                child: Text('All $hubName Collection',
-                    style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
-              ),
-            ),
-          SliverPadding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            sliver: SliverGrid(
-              delegate: SliverChildBuilderDelegate(
-                (_, i) {
-                  final tag = 'hero_hubgrid_${hubId}_${toStrSafe(hubItems[i]['id'])}_$i';
-                  return RepaintBoundary(
-                    child: LiquidTap(
-                      onTap: () => onTapItem(hubItems[i], tag),
-                      child: Hero(
-                        tag: tag,
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(13),
-                          child: CineImage(
-                            url: toStrSafe(hubItems[i]['poster']),
-                            decodeWidth: 320,
-                            fit: BoxFit.cover,
-                          ),
-                        ),
-                      ),
-                    ),
-                  );
-                },
-                childCount: hubItems.length,
-              ),
-              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: screenW >= 1100 ? 6 : (screenW >= 760 ? 5 : 3),
-                childAspectRatio: 0.66,
-                mainAxisSpacing: 11,
-                crossAxisSpacing: 11,
-              ),
-            ),
-          ),
+          ...gridSection('$hubName Movies', hubMovies, 'm'),
+          ...gridSection('$hubName Series', hubSeries, 's'),
           const SliverToBoxAdapter(child: SizedBox(height: 40)),
         ],
       ),

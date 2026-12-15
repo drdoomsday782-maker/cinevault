@@ -1,4 +1,4 @@
-# CineVault v11.0.0 Dual Build (Android Phone+TV Native Media3 OkHttp DoH+SNI HDR APK & Windows Laptop EXE)
+# CineVault v11.4.0 Dual Build (Android Phone+TV Native Media3 OkHttp DoH+SNI HDR APK & Windows Laptop EXE)
 name: Build CineVault (Android Phone + TV & Windows Laptop)
 
 on:
@@ -50,6 +50,15 @@ jobs:
               tv_features.append('<uses-feature android:name="android.software.leanback" android:required="false"/>')
           if "android.hardware.touchscreen" not in mf:
               tv_features.append('<uses-feature android:name="android.hardware.touchscreen" android:required="false"/>')
+          # Background downloads: foreground service + notification permission
+          for perm in (
+              "android.permission.FOREGROUND_SERVICE",
+              "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+              "android.permission.POST_NOTIFICATIONS",
+              "android.permission.WAKE_LOCK",
+          ):
+              if perm not in mf:
+                  tv_features.append(f'<uses-permission android:name="{perm}"/>')
           if tv_features:
               mf = mf.replace("<application", "\n    ".join(tv_features) + "\n    <application", 1)
           if "usesCleartextTraffic" not in mf:
@@ -62,6 +71,14 @@ jobs:
               mf = mf.replace(
                   '<category android:name="android.intent.category.LAUNCHER"/>',
                   '<category android:name="android.intent.category.LAUNCHER"/>\n                <category android:name="android.intent.category.LEANBACK_LAUNCHER"/>',
+                  1,
+              )
+          if "flutter_foreground_task.service.ForegroundService" not in mf:
+              mf = mf.replace(
+                  "</application>",
+                  '    <service\n            android:name="com.pravera.flutter_foreground_task.service.ForegroundService"\n'
+                  '            android:foregroundServiceType="dataSync"\n'
+                  '            android:exported="false" />\n    </application>',
                   1,
               )
           with open(manifest_path, "w", encoding="utf-8") as f:

@@ -13,6 +13,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_displaymode/flutter_displaymode.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart' as fft;
+import 'package:open_filex/open_filex.dart';
 import 'package:http/http.dart' as http;
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
@@ -1908,6 +1909,124 @@ class ResolvePreloadCache {
 }
 
 // ================= STUDIO HUB LOGOS =================
+
+/// In-app updater: downloads the new APK inside the app and opens the Android installer.
+class AppUpdater {
+  static bool _busy = false;
+  static bool promptShown = false;
+
+  static bool isNewer(String latest, String current) {
+    List<int> parse(String v) => v
+        .split('+')
+        .first
+        .split('.')
+        .map((e) => int.tryParse(e.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0)
+        .toList();
+    final List<int> a = parse(latest);
+    final List<int> b = parse(current);
+    final int n = max(a.length, b.length);
+    for (int i = 0; i < n; i++) {
+      final int x = i < a.length ? a[i] : 0;
+      final int y = i < b.length ? b[i] : 0;
+      if (x != y) return x > y;
+    }
+    return false;
+  }
+
+  static Future<void> install(BuildContext context, String apkUrl) async {
+    if (!Platform.isAndroid) {
+      await launchUrl(Uri.parse(apkUrl), mode: LaunchMode.externalApplication);
+      return;
+    }
+    if (_busy) return;
+    _busy = true;
+    final ValueNotifier<double> progress = ValueNotifier<double>(0);
+    final ValueNotifier<String> status = ValueNotifier<String>('Starting download...');
+    bool dialogOpen = true;
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          backgroundColor: const Color(0xFF141824),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+          title: const Text('Updating CineVault'),
+          content: ValueListenableBuilder<double>(
+            valueListenable: progress,
+            builder: (_, v, __) => Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                LinearProgressIndicator(value: v > 0 ? v : null, minHeight: 6),
+                const SizedBox(height: 12),
+                ValueListenableBuilder<String>(
+                  valueListenable: status,
+                  builder: (_, s, __) => Text(s, style: const TextStyle(fontSize: 13)),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    void closeDialog() {
+      if (dialogOpen && context.mounted) {
+        dialogOpen = false;
+        Navigator.of(context, rootNavigator: true).pop();
+      }
+    }
+
+    HttpClient? client;
+    try {
+      final dir = await getTemporaryDirectory();
+      final File file = File('${dir.path}/cinevault_update.apk');
+      if (await file.exists()) await file.delete();
+      client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+      final req = await client.getUrl(Uri.parse(apkUrl));
+      req.headers.set(HttpHeaders.userAgentHeader, 'CineVault-Updater');
+      final res = await req.close();
+      final String ctype = res.headers.contentType?.mimeType ?? '';
+      if (res.statusCode != 200 || ctype.contains('text/html')) {
+        throw Exception('Link is not a direct APK download');
+      }
+      final int total = res.contentLength;
+      final IOSink sink = file.openWrite();
+      int got = 0;
+      await for (final chunk in res.timeout(const Duration(seconds: 40))) {
+        sink.add(chunk);
+        got += chunk.length;
+        if (total > 0) {
+          progress.value = got / total;
+          status.value = 'Downloading ${(got / 1048576).toStringAsFixed(1)} / ${(total / 1048576).toStringAsFixed(1)} MB';
+        } else {
+          status.value = 'Downloading ${(got / 1048576).toStringAsFixed(1)} MB';
+        }
+      }
+      await sink.flush();
+      await sink.close();
+      client.close();
+      if (got < 2 * 1024 * 1024) throw Exception('Downloaded file is too small');
+      status.value = 'Opening installer...';
+      closeDialog();
+      await OpenFilex.open(file.path, type: 'application/vnd.android.package-archive');
+    } catch (_) {
+      client?.close(force: true);
+      closeDialog();
+      // Fallback: let the browser download it
+      try {
+        await launchUrl(Uri.parse(apkUrl), mode: LaunchMode.externalApplication);
+      } catch (_) {}
+    } finally {
+      _busy = false;
+    }
+  }
+}
+
+/// Home screen rows configured in the admin panel ("6. Home Screen Rows"). Empty = built-in default order.
+class HomeRowsConfig {
+  static List<Map<String, dynamic>> rows = <Map<String, dynamic>>[];
+}
 
 class StudioHubHelper {
   static const Map<String, String> _defaultTransparentLogos = {
@@ -6969,6 +7088,7 @@ class _RootGateState extends State<RootGate>
         final cached = toMapSafe(jsonDecode(rawText));
         _catalog = toMapListSafe(cached['catalog'] ?? cached['items']);
         _hubs = toMapListSafe(cached['hubs']);
+        HomeRowsConfig.rows = toMapListSafe(cached['homeRows']);
         _settings = toMapSafe(cached['settings']);
       }
     } catch (_) {}
@@ -7074,6 +7194,8 @@ class _RootGateState extends State<RootGate>
         final data = toMapSafe(jsonDecode(body));
         final rawItems = toMapListSafe(data['items'] ?? data['catalog']);
         final rawHubs = toMapListSafe(data['hubs']);
+        final rawHomeRows = toMapListSafe(data['homeRows']);
+        HomeRowsConfig.rows = rawHomeRows;
         final serverSettings = toMapSafe(data['settings']);
         final serverTmdb = toStrSafe(
           serverSettings['tmdb_api_key'] ?? serverSettings['tmdbKey'] ?? data['tmdbKey'] ?? data['tmdb_api_key'],
@@ -7131,6 +7253,7 @@ class _RootGateState extends State<RootGate>
         final encoded = jsonEncode({
           'catalog': mappedCatalog,
           'hubs': mappedHubs,
+          'homeRows': rawHomeRows,
           'settings': serverSettings.isNotEmpty ? serverSettings : _settings,
         });
 
@@ -7634,6 +7757,17 @@ class _MainShellState extends State<MainShell> {
   }
 
   @override
+  void didUpdateWidget(covariant MainShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (toStrSafe(oldWidget.settings['latest_version']) != toStrSafe(widget.settings['latest_version']) ||
+        toStrSafe(oldWidget.settings['apk_url']) != toStrSafe(widget.settings['apk_url'])) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _checkUpdate();
+      });
+    }
+  }
+
+  @override
   void dispose() {
     _searchCtrl.dispose();
     super.dispose();
@@ -7830,28 +7964,47 @@ class _MainShellState extends State<MainShell> {
     }
   }
 
-  void _checkUpdate() {
-    final latest = toStrSafe(widget.settings['latest_version'], APP_VERSION);
-    final apkUrl = toStrSafe(widget.settings['apk_url']);
-    if (latest != APP_VERSION && apkUrl.isNotEmpty) {
-      showDialog<void>(
-        context: context,
-        builder: (_) => AlertDialog(
+  void _checkUpdate({bool manual = false}) {
+    final String latest = toStrSafe(widget.settings['latest_version'], APP_VERSION);
+    final String apkUrl = toStrSafe(widget.settings['apk_url']);
+    final bool hasUpdate = apkUrl.isNotEmpty && AppUpdater.isNewer(latest, APP_VERSION);
+    if (!hasUpdate) {
+      if (manual && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('You are on the latest version')),
+        );
+      }
+      return;
+    }
+    if (!manual && AppUpdater.promptShown) return;
+    AppUpdater.promptShown = true;
+    final bool force = isTruthyFlag(widget.settings['force_update']);
+    final String notes = toStrSafe(widget.settings['update_notes'], 'New version ready');
+    showDialog<void>(
+      context: context,
+      barrierDismissible: !force,
+      builder: (dctx) => PopScope(
+        canPop: !force,
+        child: AlertDialog(
           backgroundColor: const Color(0xFF141824),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
           title: Text('Update Available (v$latest)'),
-          content: Text(toStrSafe(widget.settings['update_notes'], 'New version ready')),
+          content: Text(notes),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(context), child: const Text('Later')),
+            if (!force) TextButton(onPressed: () => Navigator.pop(dctx), child: const Text('Later')),
             ElevatedButton(
+              autofocus: true,
               style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFE50914)),
-              onPressed: () => launchUrl(Uri.parse(apkUrl), mode: LaunchMode.externalApplication),
-              child: const Text('Download APK', style: TextStyle(color: Colors.white)),
-            )
+              onPressed: () {
+                Navigator.pop(dctx);
+                AppUpdater.install(context, apkUrl);
+              },
+              child: Text(Platform.isAndroid ? 'Update Now' : 'Download', style: const TextStyle(color: Colors.white)),
+            ),
           ],
         ),
-      );
-    }
+      ),
+    );
   }
 
   void _openRequestDialog() {
@@ -7965,7 +8118,7 @@ class _MainShellState extends State<MainShell> {
         telegram: widget.telegram,
         deviceId: widget.deviceId,
         onRequest: _openRequestDialog,
-        onCheckUpdate: _checkUpdate,
+        onCheckUpdate: () => _checkUpdate(manual: true),
         onSyncUpdated: _loadLocalPrefs,
       ),
     ];
@@ -8083,6 +8236,253 @@ class _MainShellState extends State<MainShell> {
     final liveCatalogIds = widget.catalog.map((c) => toStrSafe(c['id'])).toSet();
     final liveContinueList = _continueList.where((cw) => liveCatalogIds.contains(toStrSafe(cw['id']))).toList();
     final myList = widget.catalog.where((c) => _myListIds.contains(toStrSafe(c['id']))).toList();
+
+    Widget continueSliver(String title) {
+      return SliverToBoxAdapter(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 24, 16, 12),
+                      child: Text(
+                        title,
+                        style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+                      ),
+                    ),
+                    SizedBox(
+                      height: 166,
+                      child: ListView.separated(
+                        cacheExtent: 800,
+                        physics: const BouncingScrollPhysics(),
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        scrollDirection: Axis.horizontal,
+                        itemCount: liveContinueList.length,
+                        separatorBuilder: (_, __) => const SizedBox(width: 12),
+                        itemBuilder: (_, i) {
+                          final cw = liveContinueList[i];
+                          final pos = toIntSafe(cw['pos'], 0);
+                          final dur = toIntSafe(cw['dur'], 1);
+                          final remMin = max(1, ((dur - pos) / 60).round());
+                          final double frac = (pos / max(1, dur)).clamp(0.0, 1.0).toDouble();
+                          final cwId = toStrSafe(cw['id']);
+                          return RepaintBoundary(
+                            child: LiquidTap(
+                              onTap: () => _resumeContinueDirect(cw),
+                              child: SizedBox(
+                                width: 220,
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    ClipRRect(
+                                      borderRadius: BorderRadius.circular(14),
+                                      child: Stack(
+                                        children: [
+                                          CineImage(
+                                            url: toStrSafe(cw['backdrop']),
+                                            width: 220,
+                                            height: 118,
+                                            fit: BoxFit.cover,
+                                          ),
+                                          Positioned.fill(
+                                            child: Container(
+                                              decoration: BoxDecoration(
+                                                gradient: LinearGradient(
+                                                  begin: Alignment.topCenter,
+                                                  end: Alignment.bottomCenter,
+                                                  colors: [Colors.transparent, Colors.black.withAlpha(175)],
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                          const Positioned.fill(
+                                            child: Center(
+                                              child: FastLiquidGlass(
+                                                borderRadius: 30,
+                                                padding: EdgeInsets.all(10),
+                                                child: Icon(Icons.play_arrow_rounded, size: 24, color: Colors.white),
+                                              ),
+                                            ),
+                                          ),
+                                          Positioned(
+                                            right: 8,
+                                            bottom: 10,
+                                            child: Container(
+                                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                              decoration: BoxDecoration(
+                                                color: Colors.black.withAlpha(185),
+                                                borderRadius: BorderRadius.circular(6),
+                                              ),
+                                              child: Text(
+                                                fmtDuration(Duration(seconds: pos)),
+                                                style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w800),
+                                              ),
+                                            ),
+                                          ),
+                                          Positioned(
+                                            left: 0,
+                                            right: 0,
+                                            bottom: 0,
+                                            child: LinearProgressIndicator(
+                                              value: frac,
+                                              minHeight: 3.5,
+                                              backgroundColor: Colors.white24,
+                                              color: const Color(0xFFE50914),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(height: 6),
+                                    Row(
+                                      children: [
+                                        Expanded(
+                                          child: Column(
+                                            crossAxisAlignment: CrossAxisAlignment.start,
+                                            children: [
+                                              Text(
+                                                toStrSafe(cw['subtitle'] ?? cw['title']),
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                                              ),
+                                              Text(
+                                                '${remMin}m left • Tap to resume',
+                                                style: const TextStyle(fontSize: 11, color: Colors.white54),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                        PopupMenuButton<String>(
+                                          padding: EdgeInsets.zero,
+                                          iconSize: 18,
+                                          color: const Color(0xFF141824),
+                                          onSelected: (val) {
+                                            if (val == 'rm') {
+                                              _removeContinue(cwId);
+                                            } else if (val == 'info') {
+                                              final item = widget.catalog.firstWhere(
+                                                (c) => toStrSafe(c['id']) == cwId,
+                                                orElse: () => <String, dynamic>{},
+                                              );
+                                              if (item.isNotEmpty) _openDetail(item);
+                                            }
+                                          },
+                                          itemBuilder: (_) => const [
+                                            PopupMenuItem<String>(value: 'info', child: Text('View Details')),
+                                            PopupMenuItem<String>(value: 'rm', child: Text('Remove')),
+                                          ],
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              );
+    }
+
+    List<Widget> hubRowSlivers() {
+              final hubRowsOnHome = <Widget>[];
+              for (int hIdx = 0; hIdx < widget.hubs.length; hIdx++) {
+                final hub = widget.hubs[hIdx];
+                final extracted = StudioHubHelper.extractHubRows(hub, filteredCatalog);
+                for (final r in extracted) {
+                  hubRowsOnHome.add(
+                    SliverToBoxAdapter(
+                      child: _posterRow(
+                        r.title,
+                        'homehub_${hIdx}_${r.rowIndex}',
+                        r.items,
+                        onTitleTap: () {
+                          pushCinematic<void>(
+                            context,
+                            HubScreen(
+                              hub: hub,
+                              catalog: widget.catalog,
+                              onTapItem: (it, tag) => _openDetail(it, heroTag: tag),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  );
+                }
+              }
+              return hubRowsOnHome;
+    }
+
+    String rowTitle(Map<String, dynamic> r, String fallback) {
+      final t = toStrSafe(r['title']).trim();
+      return (t.isEmpty ? fallback : t).replaceAll('{name}', widget.userName);
+    }
+
+    final List<Widget> rowSlivers = <Widget>[];
+    final List<Map<String, dynamic>> rowCfg = HomeRowsConfig.rows;
+    if (rowCfg.isEmpty) {
+      // Default order (no admin configuration)
+      if (liveContinueList.isNotEmpty) rowSlivers.add(continueSliver('Continue Watching for ${widget.userName}'));
+      if (top10Items.isNotEmpty) rowSlivers.add(SliverToBoxAdapter(child: _top10Row(top10Items)));
+      if (recentItems.isNotEmpty) rowSlivers.add(SliverToBoxAdapter(child: _posterRow('Recently Added', 'recent', recentItems)));
+      if (myList.isNotEmpty) rowSlivers.add(SliverToBoxAdapter(child: _posterRow('My List', 'mylist', myList)));
+      rowSlivers.addAll(hubRowSlivers());
+      if (movies.isNotEmpty) rowSlivers.add(SliverToBoxAdapter(child: _posterRow('Movies For You', 'movies', movies)));
+      if (series.isNotEmpty) rowSlivers.add(SliverToBoxAdapter(child: _posterRow('Binge-Worthy Series', 'series', series)));
+    } else {
+      // Admin panel decides which rows show, their headings and their order
+      final Map<String, Map<String, dynamic>> byId = <String, Map<String, dynamic>>{
+        for (final c in filteredCatalog) toStrSafe(c['id']): c,
+      };
+      for (final r in rowCfg) {
+        if (r['enabled'] == false) continue;
+        final String kind = toStrSafe(r['kind']);
+        final String key = toStrSafe(r['key']);
+        if (kind == 'custom') {
+          final List<Map<String, dynamic>> items = <Map<String, dynamic>>[];
+          final dynamic rawIds = r['itemIds'];
+          if (rawIds is List) {
+            for (final v in rawIds) {
+              final it = byId[toStrSafe(v)];
+              if (it != null) items.add(it);
+            }
+          }
+          if (items.isNotEmpty) {
+            rowSlivers.add(SliverToBoxAdapter(child: _posterRow(rowTitle(r, 'Picks'), 'cust_${toStrSafe(r['id'])}', items)));
+          }
+        } else if (key == 'continue') {
+          if (liveContinueList.isNotEmpty) {
+            rowSlivers.add(continueSliver(rowTitle(r, 'Continue Watching for ${widget.userName}')));
+          }
+        } else if (key == 'top10') {
+          if (top10Items.isNotEmpty) {
+            rowSlivers.add(SliverToBoxAdapter(child: _top10Row(top10Items, rowTitle(r, 'Top 10 Today'))));
+          }
+        } else if (key == 'recent') {
+          if (recentItems.isNotEmpty) {
+            rowSlivers.add(SliverToBoxAdapter(child: _posterRow(rowTitle(r, 'Recently Added'), 'recent', recentItems)));
+          }
+        } else if (key == 'mylist') {
+          if (myList.isNotEmpty) {
+            rowSlivers.add(SliverToBoxAdapter(child: _posterRow(rowTitle(r, 'My List'), 'mylist', myList)));
+          }
+        } else if (key == 'hubs') {
+          rowSlivers.addAll(hubRowSlivers());
+        } else if (key == 'movies') {
+          if (movies.isNotEmpty) {
+            rowSlivers.add(SliverToBoxAdapter(child: _posterRow(rowTitle(r, 'Movies For You'), 'movies', movies)));
+          }
+        } else if (key == 'series') {
+          if (series.isNotEmpty) {
+            rowSlivers.add(SliverToBoxAdapter(child: _posterRow(rowTitle(r, 'Binge-Worthy Series'), 'series', series)));
+          }
+        }
+      }
+    }
 
     return RefreshIndicator(
       color: const Color(0xFFE50914),
@@ -8368,188 +8768,7 @@ class _MainShellState extends State<MainShell> {
                   ],
                 ),
               ),
-            if (liveContinueList.isNotEmpty)
-              SliverToBoxAdapter(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 24, 16, 12),
-                      child: Text(
-                        'Continue Watching for ${widget.userName}',
-                        style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
-                      ),
-                    ),
-                    SizedBox(
-                      height: 166,
-                      child: ListView.separated(
-                        cacheExtent: 800,
-                        physics: const BouncingScrollPhysics(),
-                        padding: const EdgeInsets.symmetric(horizontal: 16),
-                        scrollDirection: Axis.horizontal,
-                        itemCount: liveContinueList.length,
-                        separatorBuilder: (_, __) => const SizedBox(width: 12),
-                        itemBuilder: (_, i) {
-                          final cw = liveContinueList[i];
-                          final pos = toIntSafe(cw['pos'], 0);
-                          final dur = toIntSafe(cw['dur'], 1);
-                          final remMin = max(1, ((dur - pos) / 60).round());
-                          final double frac = (pos / max(1, dur)).clamp(0.0, 1.0).toDouble();
-                          final cwId = toStrSafe(cw['id']);
-                          return RepaintBoundary(
-                            child: LiquidTap(
-                              onTap: () => _resumeContinueDirect(cw),
-                              child: SizedBox(
-                                width: 220,
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    ClipRRect(
-                                      borderRadius: BorderRadius.circular(14),
-                                      child: Stack(
-                                        children: [
-                                          CineImage(
-                                            url: toStrSafe(cw['backdrop']),
-                                            width: 220,
-                                            height: 118,
-                                            fit: BoxFit.cover,
-                                          ),
-                                          Positioned.fill(
-                                            child: Container(
-                                              decoration: BoxDecoration(
-                                                gradient: LinearGradient(
-                                                  begin: Alignment.topCenter,
-                                                  end: Alignment.bottomCenter,
-                                                  colors: [Colors.transparent, Colors.black.withAlpha(175)],
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                          const Positioned.fill(
-                                            child: Center(
-                                              child: FastLiquidGlass(
-                                                borderRadius: 30,
-                                                padding: EdgeInsets.all(10),
-                                                child: Icon(Icons.play_arrow_rounded, size: 24, color: Colors.white),
-                                              ),
-                                            ),
-                                          ),
-                                          Positioned(
-                                            right: 8,
-                                            bottom: 10,
-                                            child: Container(
-                                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                              decoration: BoxDecoration(
-                                                color: Colors.black.withAlpha(185),
-                                                borderRadius: BorderRadius.circular(6),
-                                              ),
-                                              child: Text(
-                                                fmtDuration(Duration(seconds: pos)),
-                                                style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w800),
-                                              ),
-                                            ),
-                                          ),
-                                          Positioned(
-                                            left: 0,
-                                            right: 0,
-                                            bottom: 0,
-                                            child: LinearProgressIndicator(
-                                              value: frac,
-                                              minHeight: 3.5,
-                                              backgroundColor: Colors.white24,
-                                              color: const Color(0xFFE50914),
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                    const SizedBox(height: 6),
-                                    Row(
-                                      children: [
-                                        Expanded(
-                                          child: Column(
-                                            crossAxisAlignment: CrossAxisAlignment.start,
-                                            children: [
-                                              Text(
-                                                toStrSafe(cw['subtitle'] ?? cw['title']),
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
-                                              ),
-                                              Text(
-                                                '${remMin}m left • Tap to resume',
-                                                style: const TextStyle(fontSize: 11, color: Colors.white54),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                        PopupMenuButton<String>(
-                                          padding: EdgeInsets.zero,
-                                          iconSize: 18,
-                                          color: const Color(0xFF141824),
-                                          onSelected: (val) {
-                                            if (val == 'rm') {
-                                              _removeContinue(cwId);
-                                            } else if (val == 'info') {
-                                              final item = widget.catalog.firstWhere(
-                                                (c) => toStrSafe(c['id']) == cwId,
-                                                orElse: () => <String, dynamic>{},
-                                              );
-                                              if (item.isNotEmpty) _openDetail(item);
-                                            }
-                                          },
-                                          itemBuilder: (_) => const [
-                                            PopupMenuItem<String>(value: 'info', child: Text('View Details')),
-                                            PopupMenuItem<String>(value: 'rm', child: Text('Remove')),
-                                          ],
-                                        ),
-                                      ],
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          );
-                        },
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            if (top10Items.isNotEmpty) SliverToBoxAdapter(child: _top10Row(top10Items)),
-            if (recentItems.isNotEmpty) SliverToBoxAdapter(child: _posterRow('Recently Added', 'recent', recentItems)),
-            if (myList.isNotEmpty) SliverToBoxAdapter(child: _posterRow('My List', 'mylist', myList)),
-            ...(() {
-              final hubRowsOnHome = <Widget>[];
-              for (int hIdx = 0; hIdx < widget.hubs.length; hIdx++) {
-                final hub = widget.hubs[hIdx];
-                final extracted = StudioHubHelper.extractHubRows(hub, filteredCatalog);
-                for (final r in extracted) {
-                  hubRowsOnHome.add(
-                    SliverToBoxAdapter(
-                      child: _posterRow(
-                        r.title,
-                        'homehub_${hIdx}_${r.rowIndex}',
-                        r.items,
-                        onTitleTap: () {
-                          pushCinematic<void>(
-                            context,
-                            HubScreen(
-                              hub: hub,
-                              catalog: widget.catalog,
-                              onTapItem: (it, tag) => _openDetail(it, heroTag: tag),
-                            ),
-                          );
-                        },
-                      ),
-                    ),
-                  );
-                }
-              }
-              return hubRowsOnHome;
-            })(),
-            if (movies.isNotEmpty) SliverToBoxAdapter(child: _posterRow('Movies For You', 'movies', movies)),
-            if (series.isNotEmpty) SliverToBoxAdapter(child: _posterRow('Binge-Worthy Series', 'series', series)),
+            ...rowSlivers,
             const SliverToBoxAdapter(child: SizedBox(height: 110)),
           ],
         ],
@@ -8557,7 +8776,7 @@ class _MainShellState extends State<MainShell> {
     );
   }
 
-  Widget _top10Row(List<Map<String, dynamic>> items) {
+  Widget _top10Row(List<Map<String, dynamic>> items, [String title = 'Top 10 Today']) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -8582,9 +8801,9 @@ class _MainShellState extends State<MainShell> {
                 ),
               ),
               const SizedBox(width: 9),
-              const Text(
-                'Top 10 Today',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+              Text(
+                title,
+                style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
               ),
             ],
           ),

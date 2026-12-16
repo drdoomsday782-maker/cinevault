@@ -56,6 +56,7 @@ jobs:
               "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
               "android.permission.POST_NOTIFICATIONS",
               "android.permission.WAKE_LOCK",
+              "android.permission.REQUEST_INSTALL_PACKAGES",
           ):
               if perm not in mf:
                   tv_features.append(f'<uses-permission android:name="{perm}"/>')
@@ -209,7 +210,43 @@ jobs:
                                   f.write(patched)
                               print(f"Bumped compileSdk >= 36 in plugin: {pkg.get('name')} ({gf})")
 
+          # 4b. Stable release signing: lets in-app updates install over the existing app
+          import shutil
+          ks_pass = "FI3JFMUv3z9A0tfoxWhA"
+          if os.path.exists("cinevault.jks"):
+              shutil.copy("cinevault.jks", "android/app/cinevault.jks")
+              for gpath, is_kts in ((kts_path, True), (groovy_path, False)):
+                  if not os.path.exists(gpath):
+                      continue
+                  with open(gpath, "r", encoding="utf-8") as f:
+                      g = f.read()
+                  if "cinevault.jks" not in g:
+                      if is_kts:
+                          sign_block = '\n    signingConfigs {\n        create("release") {\n            storeFile = file("cinevault.jks")\n            storePassword = "KSP"\n            keyAlias = "cinevault"\n            keyPassword = "KSP"\n        }\n    }'.replace("KSP", ks_pass)
+                          g = g.replace("android {", "android {" + sign_block, 1)
+                          g = g.replace('signingConfigs.getByName("debug")', 'signingConfigs.getByName("release")')
+                      else:
+                          sign_block = '\n    signingConfigs {\n        release {\n            storeFile file("cinevault.jks")\n            storePassword "KSP"\n            keyAlias "cinevault"\n            keyPassword "KSP"\n        }\n    }'.replace("KSP", ks_pass)
+                          g = g.replace("android {", "android {" + sign_block, 1)
+                          g = g.replace("signingConfig signingConfigs.debug", "signingConfig signingConfigs.release")
+                      with open(gpath, "w", encoding="utf-8") as f:
+                          f.write(g)
+              print("Release signing with cinevault.jks enabled")
+          else:
+              print("WARNING: cinevault.jks not found - APK is signed with a temporary key, in-app update cannot install over the old app")
+
           print("Android Phone + TV Media3 HDR setup complete for package:", pkg_name)
+          PY
+
+      - name: Sync APP_VERSION from pubspec
+        run: |
+          python3 - <<'PY'
+          import re
+          v = re.search(r"^version:\s*([0-9.]+)", open("pubspec.yaml", encoding="utf-8").read(), re.M).group(1)
+          s = open("lib/main.dart", encoding="utf-8").read()
+          s = re.sub(r"const String APP_VERSION = '[^']*';", "const String APP_VERSION = '" + v + "';", s, count=1)
+          open("lib/main.dart", "w", encoding="utf-8").write(s)
+          print("APP_VERSION =", v)
           PY
 
       - name: Build Android Release APK
@@ -319,6 +356,17 @@ jobs:
 
       - name: Install Flutter packages
         run: flutter pub get
+
+      - name: Sync APP_VERSION from pubspec
+        run: |
+          python3 - <<'PY'
+          import re
+          v = re.search(r"^version:\s*([0-9.]+)", open("pubspec.yaml", encoding="utf-8").read(), re.M).group(1)
+          s = open("lib/main.dart", encoding="utf-8").read()
+          s = re.sub(r"const String APP_VERSION = '[^']*';", "const String APP_VERSION = '" + v + "';", s, count=1)
+          open("lib/main.dart", "w", encoding="utf-8").write(s)
+          print("APP_VERSION =", v)
+          PY
 
       - name: Build Windows Release EXE
         run: flutter build windows --release

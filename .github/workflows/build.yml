@@ -358,15 +358,14 @@ jobs:
         run: flutter pub get
 
       - name: Sync APP_VERSION from pubspec
+        shell: python
         run: |
-          python3 - <<'PY'
           import re
           v = re.search(r"^version:\s*([0-9.]+)", open("pubspec.yaml", encoding="utf-8").read(), re.M).group(1)
           s = open("lib/main.dart", encoding="utf-8").read()
           s = re.sub(r"const String APP_VERSION = '[^']*';", "const String APP_VERSION = '" + v + "';", s, count=1)
           open("lib/main.dart", "w", encoding="utf-8").write(s)
           print("APP_VERSION =", v)
-          PY
 
       - name: Build Windows Release EXE
         run: flutter build windows --release
